@@ -1469,8 +1469,8 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
                 //}
             }
         }
-        // Prerender full pages only when explicitly enabled.
-        if (PRERENDERED_PAGE_COUNT > 0 && !visible_pages.empty()) {
+        // prerender pages
+        if (visible_pages.size() > 0) {
             int num_pages = document_view->get_document()->num_pages();
             int max_page = visible_pages[visible_pages.size() - 1];
             for (int i = 0; i < (PRERENDERED_PAGE_COUNT + 1); i++) {
