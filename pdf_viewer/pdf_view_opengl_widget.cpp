@@ -773,7 +773,7 @@ PdfViewOpenGLWidget::PdfViewOpenGLWidget(DocumentView* document_view, PdfRendere
 #endif
     //    format.setSwapBehavior(QSurfaceFormat::SwapBehavior::SingleBuffer);
     //    format.setSwapInterval(0);
-    format.setSamples(4);
+    format.setSamples(0);
     format.setProfile(QSurfaceFormat::CoreProfile);
     this->setFormat(format);
 
