@@ -835,7 +835,7 @@ int main(int argc, char* args[]) {
     locks.lock = lock_mutex;
     locks.unlock = unlock_mutex;
 
-    fz_context* mupdf_context = fz_new_context(nullptr, &locks, FZ_STORE_DEFAULT);
+    fz_context* mupdf_context = fz_new_context(nullptr, &locks, 16 * 1024 * 1024);
 
     if (!VERBOSE) {
         fz_set_warning_callback(mupdf_context, nullptr, nullptr);
