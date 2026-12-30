@@ -202,6 +202,10 @@ void generate_bezier_with_endpoints_and_velocity(
 
 }
 
+static const NormalizedWindowRect page_prefetch_margin({-1.0f, -1.5f, 1.0f, 1.5f});
+// Allow a slice to start before a fast scroll moves it into the viewport.
+static const NormalizedWindowRect reading_slice_lookahead({-1.0f, -2.5f, 1.0f, 2.5f});
+
 bool num_slices_for_page_rect(PagelessDocumentRect page_rect, int* h_slices, int* v_slices) {
     /*
     determines the number of vertical/horizontal slices when rendering
@@ -1025,6 +1029,8 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
     }
 
     bool is_sliced = num_slices_for_page_rect(page_rect, &nh, &nv);
+    const bool use_lookahead = is_sliced && !in_overview && !document_view->is_presentation_mode();
+    const auto& slice_request_area = use_lookahead ? reading_slice_lookahead : page_prefetch_margin;
 
     for (int i = 0; i < nh * nv; i++) {
         int v_index = i / nh;
@@ -1053,15 +1059,8 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             document_to_overview_rect(DocumentRect(slice_document_rect, page_number)) :
             DocumentRect(slice_document_rect, page_number).to_window_normalized(document_view);
 
-        // we add some slack so we pre-render nearby slices
-        NormalizedWindowRect full_window_rect;
-        full_window_rect.x0 = -1;
-        full_window_rect.x1 = 1;
-        full_window_rect.y0 = -1.5f;
-        full_window_rect.y1 = 1.5f;
-
         // don't render invisible slices
-        if (is_sliced && (!rects_intersect(slice_window_rect, full_window_rect))) {
+        if (is_sliced && !rects_intersect(slice_window_rect, slice_request_area)) {
             continue;
         }
 
@@ -1481,6 +1480,9 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
                     PagelessDocumentRect page_rect({ 0, 0, page_width, page_height });
                     int nh, nv;
                     const bool is_sliced = num_slices_for_page_rect(page_rect, &nh, &nv);
+                    // render_page already requests the visible slices and nearby margin.
+                    // Keep explicit prefetch of later pages independent of that margin.
+                    if (is_sliced && i == 0) continue;
 
                     for (int k = 0; k < nh * nv; k++) {
                         pdf_renderer->find_rendered_page(
