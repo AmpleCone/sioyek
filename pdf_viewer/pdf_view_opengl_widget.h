@@ -5,6 +5,7 @@
 #include <mutex>
 #include <optional>
 #include <utility>
+#include <tuple>
 #include <array>
 
 //#include <qopenglfunctions_3_1.h>
@@ -106,8 +107,24 @@ public:
     };
 
     ColorPalette get_current_color_mode();
+    void begin_performance_navigation(int page, float zoom);
 private:
     static OpenGLSharedResources shared_gl_objects;
+
+    struct FrameTiming {
+        using View = std::tuple<const Document*, int, float, float, float, qreal, QSize>;
+        std::optional<View> view;
+        qint64 started_us = 0;
+        bool navigation = false;
+        bool awaiting_clear = false;
+        bool tracking_paint = false;
+        bool frame_pending = false;
+        int visible_count = 0;
+        int textured_count = 0;
+        int exact_count = 0;
+    };
+    std::optional<FrameTiming> frame_timing;
+    std::optional<std::tuple<GLuint, QSize, qreal, bool>> traced_framebuffer;
 
     bool is_opengl_initialized = false;
     GLuint vertex_array_object;

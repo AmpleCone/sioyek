@@ -1,6 +1,152 @@
 #include "pdf_renderer.h"
+#include "render_performance.h"
 #include "utils.h"
+#include <QJsonDocument>
+#include <QOpenGLContext>
+#include <QRegularExpression>
+#include <chrono>
 #include <qdatetime.h>
+
+RenderPerformance::RenderPerformance() : file(qEnvironmentVariable("SIOYEK_RENDER_TRACE")) {
+    if (!file.fileName().isEmpty()) {
+        enabled = file.open(QIODevice::WriteOnly | QIODevice::Truncate);
+        if (!enabled) {
+            qWarning("Sioyek could not open SIOYEK_RENDER_TRACE");
+        }
+    }
+}
+
+RenderPerformance* RenderPerformance::get() {
+    static RenderPerformance trace;
+    return trace.enabled ? &trace : nullptr;
+}
+
+qint64 RenderPerformance::now_us() {
+    using namespace std::chrono;
+    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+static const char* region_name(RenderRequestRegion region) {
+    static const char* const regions[] = {"unclassified", "visible", "margin", "outside_margin", "future_page", "lookahead"};
+    return regions[static_cast<int>(region)];
+}
+
+QString RenderPerformance::token(const void* pointer) {
+    return pointer ? QString::number(reinterpret_cast<quintptr>(pointer), 16) : QString();
+}
+
+QString RenderPerformance::document_id(const std::wstring& path) {
+    return QString::number(static_cast<qulonglong>(qHash(QString::fromStdWString(path))), 16);
+}
+
+QJsonObject RenderPerformance::request_fields(const RenderRequest& request) {
+    return {
+        {"document", document_id(request.path)},
+        {"page", request.page + 1},
+        {"slice", request.slice_index},
+        {"columns", request.num_h_slices},
+        {"rows", request.num_v_slices},
+        {"zoom", request.zoom_level},
+        {"dpr", request.display_scale},
+        {"annotations", request.should_render_annotations},
+        {"region", region_name(request.region)},
+    };
+}
+
+static qint64 pixmap_bytes(const fz_pixmap* pixmap) {
+    return static_cast<qint64>(pixmap->stride) * pixmap->h;
+}
+
+static QJsonObject texture_fields(const RenderResponse& response, GLuint texture) {
+    auto fields = RenderPerformance::request_fields(response.request);
+    auto* context = QOpenGLContext::currentContext();
+    auto* group = context ? context->shareGroup() : nullptr;
+    fields.insert("texture", static_cast<qint64>(texture));
+    fields.insert("rgb_bytes", static_cast<qint64>(response.width) * response.height * 3);
+    fields.insert("context", RenderPerformance::token(context));
+    fields.insert("share_group", RenderPerformance::token(group));
+    fields.insert("owner_group", RenderPerformance::token(reinterpret_cast<void*>(response.texture_share_group)));
+    fields.insert("context_current", context != nullptr);
+    fields.insert("compatible_group", group && reinterpret_cast<quintptr>(group) == response.texture_share_group);
+    return fields;
+}
+
+static void trace_render_document(const char* event, int thread_index, const std::wstring& path,
+    const fz_document* document, const fz_context* context) {
+    if (auto* trace = RenderPerformance::get()) {
+        trace->record(event, {{"document", RenderPerformance::document_id(path)}, {"thread", thread_index},
+            {"handle", RenderPerformance::token(document)}, {"mupdf_context", RenderPerformance::token(context)}});
+    }
+}
+
+static void trace_task_estimate(const RenderRequest& request, int thread_index, fz_irect bbox) {
+    RenderPerformance::get()->record("task_estimate", {
+        {"thread", thread_index}, {"document", RenderPerformance::document_id(request.path)},
+        {"zoom", request.zoom_level}, {"estimated_bytes", (static_cast<qint64>(bbox.x1) - bbox.x0) *
+            (static_cast<qint64>(bbox.y1) - bbox.y0) * 3},
+    });
+}
+
+// The whole-page MuPDF helper loads its own page. Only the opt-in trace makes
+// this extra bounds lookup, and a failure here must not change the render path.
+static void trace_whole_page_estimate(fz_context* context, fz_document* document,
+    const RenderRequest& request, int thread_index, fz_matrix transform) {
+    fz_page* page = nullptr;
+    fz_var(page);
+    fz_try(context) {
+        page = fz_load_page(context, document, request.page);
+        trace_task_estimate(request, thread_index, fz_round_rect(fz_transform_rect(fz_bound_page(context, page), transform)));
+    }
+    fz_always(context) {
+        fz_drop_page(context, page);
+    }
+    fz_catch(context) {
+        RenderPerformance::get()->record("task_estimate_unavailable", {{"thread", thread_index}});
+    }
+}
+
+void RenderPerformance::record(const char* event, QJsonObject fields) {
+    std::lock_guard<std::mutex> lock(mutex);
+    fields.insert("event", QString::fromLatin1(event));
+    fields.insert("us", now_us());
+    file.write(QJsonDocument(fields).toJson(QJsonDocument::Compact) + '\n');
+}
+
+void RenderPerformance::snapshot_store(fz_context* context) {
+    // Sample the fixed MuPDF version's reported totals only on explicit state queries.
+    // The dump holds MuPDF's allocator lock while writing. Keep a small tail
+    // in Qt memory so the output callback never reenters the MuPDF allocator.
+    QByteArray tail;
+    tail.reserve(1024);
+    fz_output* output = nullptr;
+    fz_var(output);
+    fz_try(context) {
+        output = fz_new_output(context, 0, &tail,
+            [](fz_context*, void* state, const void* data, size_t size) {
+                if (!size) return;
+                auto& bytes = *static_cast<QByteArray*>(state);
+                const auto keep = static_cast<qsizetype>(std::min<size_t>(size, 512));
+                bytes.remove(0, std::max<qsizetype>(0, bytes.size() + keep - 1024));
+                bytes.append(static_cast<const char*>(data) + size - keep, keep);
+            }, nullptr, nullptr);
+        fz_debug_store(context, output);
+        fz_close_output(context, output);
+        static const QRegularExpression totals(QStringLiteral("STORE\\s+max=(\\d+), size=(\\d+), actual size=(\\d+)"));
+        const auto match = totals.match(QString::fromLatin1(tail));
+        if (match.hasMatch()) {
+            record("mupdf_store", {{"max_bytes", match.captured(1).toLongLong()},
+                {"bytes", match.captured(2).toLongLong()}, {"listed_bytes", match.captured(3).toLongLong()}});
+        } else {
+            record("mupdf_store_unavailable");
+        }
+    }
+    fz_always(context) {
+        fz_drop_output(context, output);
+    }
+    fz_catch(context) {
+        record("mupdf_store_unavailable");
+    }
+}
 
 extern bool LINEAR_TEXTURE_FILTERING;
 extern int NUM_V_SLICES;
@@ -64,7 +210,7 @@ void PdfRenderer::join_threads()
 }
 
 
-void PdfRenderer::add_request(std::wstring document_path, int page, bool should_render_annotations, float zoom_level, float display_scale, int index, int num_h_slices, int num_v_slices) {
+void PdfRenderer::add_request(std::wstring document_path, int page, bool should_render_annotations, float zoom_level, float display_scale, int index, int num_h_slices, int num_v_slices, RenderRequestRegion region) {
     //fz_document* doc = get_document_with_path(document_path);
     if (document_path.size() > 0) {
         RenderRequest req;
@@ -76,6 +222,7 @@ void PdfRenderer::add_request(std::wstring document_path, int page, bool should_
         req.num_v_slices = num_v_slices;
         req.display_scale = display_scale;
         req.should_render_annotations = should_render_annotations;
+        req.region = region;
 
         pending_requests_mutex.lock();
         // if the zoom level has changed, there is no point in previous requests with a different zoom level
@@ -91,10 +238,16 @@ void PdfRenderer::add_request(std::wstring document_path, int page, bool should_
             }
         }
         if (should_add) {
+            if (RenderPerformance::get()) {
+                req.queued_us = RenderPerformance::now_us();
+            }
             pending_render_requests.push_back(req);
         }
         if (pending_render_requests.size() > (size_t) MAX_PENDING_REQUESTS) {
             pending_render_requests.erase(pending_render_requests.begin());
+        }
+        if (auto* trace = RenderPerformance::get()) {
+            trace->record("queue", {{"depth", static_cast<int>(pending_render_requests.size())}});
         }
         pending_requests_mutex.unlock();
     }
@@ -137,7 +290,8 @@ void PdfRenderer::add_request(std::wstring document_path,
 
 //should only be called from the main thread
 
-GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height) {
+GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, bool* exact_match, RenderRequestRegion region) {
+    if (exact_match) *exact_match = false;
     //fz_document* doc = get_document_with_path(path);
     if (path.size() > 0) {
         RenderRequest req;
@@ -191,15 +345,27 @@ GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_
                     // OpenGL usually expects powers of two textures and since our pixmaps dimensions are
                     // often not powers of two, we set the unpack alignment to 1 (no alignment) 
 
+                    auto* trace = RenderPerformance::get();
+                    if (trace) {
+                        auto* context = QOpenGLContext::currentContext();
+                        cached_resp.texture_share_group = reinterpret_cast<quintptr>(context ? context->shareGroup() : nullptr);
+                        if (result) trace->record("texture_create", texture_fields(cached_resp, result));
+                    }
+                    const qint64 upload_start = trace ? RenderPerformance::now_us() : 0;
                     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
                     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, cached_resp.pixmap->w, cached_resp.pixmap->h, 0, GL_RGB, GL_UNSIGNED_BYTE, cached_resp.pixmap->samples);
                     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                    if (trace && result) {
+                        const qint64 upload_us = RenderPerformance::now_us() - upload_start;
+                        auto fields = texture_fields(cached_resp, result);
+                        fields.insert("upload_region", region_name(region));
+                        fields.insert("duration_us", upload_us);
+                        trace->record("texture_upload", fields);
+                    }
 
                     // don't need the pixmap anymore
-                    pixmap_drop_mutex[cached_resp.thread].lock();
-                    pixmaps_to_drop[cached_resp.thread].push_back(cached_resp.pixmap);
+                    queue_pixmap_drop(cached_resp, "upload");
                     cached_resp.texture = result;
-                    pixmap_drop_mutex[cached_resp.thread].unlock();
 
                 }
                 break;
@@ -209,11 +375,11 @@ GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_
         if (result == 0) {
             if (TOUCH_MODE) {
                 if (!no_rerender) {
-                    add_request(path, page, should_render_annotations, zoom_level, display_scale, index, num_h_slices, num_v_slices);
+                    add_request(path, page, should_render_annotations, zoom_level, display_scale, index, num_h_slices, num_v_slices, region);
                 }
             }
             else {
-                add_request(path, page, should_render_annotations, zoom_level, display_scale, index, num_h_slices, num_v_slices);
+                add_request(path, page, should_render_annotations, zoom_level, display_scale, index, num_h_slices, num_v_slices, region);
             }
             return try_closest_rendered_page(
                 path,
@@ -228,6 +394,7 @@ GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_
                 page_height
             );
         }
+        if (exact_match) *exact_match = true;
         return result;
     }
     return 0;
@@ -324,14 +491,15 @@ void PdfRenderer::delete_old_pages(bool force_all, bool invalidate_all) {
         int index_to_delete = indices_to_delete[j];
         RenderResponse resp = cached_responses[index_to_delete];
 
-        pixmap_drop_mutex[resp.thread].lock();
         if (resp.texture == 0) {
-            pixmaps_to_drop[resp.thread].push_back(resp.pixmap);
+            queue_pixmap_drop(resp, "eviction");
         }
-        pixmap_drop_mutex[resp.thread].unlock();
 
         if (resp.texture != 0) {
+            auto* trace = RenderPerformance::get();
+            if (trace) trace->record("texture_retire", texture_fields(resp, resp.texture));
             glDeleteTextures(1, &resp.texture);
+            if (trace) trace->record("texture_delete_call", texture_fields(resp, resp.texture));
         }
 
         cached_responses.erase(cached_responses.begin() + index_to_delete);
@@ -477,6 +645,7 @@ fz_document* PdfRenderer::get_document_with_path(int thread_index, fz_context* m
 
             std::lock_guard<std::mutex> lock(opened_documents_mutex);
             opened_documents[make_pair(thread_index, path)] = ret_val;
+            trace_render_document("render_document_open", thread_index, path, ret_val, mupdf_context);
         }
     }
     fz_catch(mupdf_context) {
@@ -486,12 +655,37 @@ fz_document* PdfRenderer::get_document_with_path(int thread_index, fz_context* m
     return ret_val;
 }
 
-void PdfRenderer::delete_old_pixmaps(int thread_index, fz_context* mupdf_context) {
+void PdfRenderer::queue_pixmap_drop(const RenderResponse& response, const char* reason) {
+    std::lock_guard<std::mutex> lock(pixmap_drop_mutex[response.thread]);
+    auto* trace = RenderPerformance::get();
+    const qint64 queued_us = trace ? RenderPerformance::now_us() : 0;
+    if (trace && response.pixmap) {
+        auto fields = RenderPerformance::request_fields(response.request);
+        fields.insert("thread", response.thread);
+        fields.insert("pixmap", RenderPerformance::token(response.pixmap));
+        fields.insert("bytes", pixmap_bytes(response.pixmap));
+        fields.insert("reason", reason);
+        trace->record("pixmap_queued_for_drop", fields);
+    }
+    pixmaps_to_drop[response.thread].push_back({response.pixmap, queued_us});
+}
+
+void PdfRenderer::delete_old_pixmaps(int thread_index, fz_context* mupdf_context, bool between_tasks) {
     // this function should only be called from the worker thread
     pixmap_drop_mutex[thread_index].lock();
     for (size_t i = 0; i < pixmaps_to_drop[thread_index].size(); i++) {
+        auto* trace = RenderPerformance::get();
+        const auto deferred = pixmaps_to_drop[thread_index][i];
+        const auto* pixmap = deferred.pixmap;
+        const qint64 bytes = trace && pixmap ? pixmap_bytes(pixmap) : 0;
+        const QString token = bytes ? RenderPerformance::token(pixmap) : QString();
         fz_try(mupdf_context) {
-            fz_drop_pixmap(mupdf_context, pixmaps_to_drop[thread_index][i]);
+            fz_drop_pixmap(mupdf_context, deferred.pixmap);
+            if (trace && bytes) trace->record("pixmap_drop", {
+                {"bytes", bytes}, {"thread", thread_index}, {"pixmap", token},
+                {"release_delay_us", RenderPerformance::now_us() - deferred.queued_us},
+                {"between_tasks", between_tasks},
+            });
         }
         fz_catch(mupdf_context) {
             std::wcout << "Error: could not drop pixmap" << std::endl;
@@ -537,8 +731,9 @@ void PdfRenderer::run(int thread_index) {
 
         if (are_documents_invalidated) {
             std::lock_guard<std::mutex> lock(opened_documents_mutex);
-            for (auto [_, document] : opened_documents) {
+            for (auto [key, document] : opened_documents) {
                 fz_drop_document(mupdf_context, document);
+                trace_render_document("render_document_drop", key.first, key.second, document, mupdf_context);
             }
             opened_documents.clear();
             are_documents_invalidated = false;
@@ -562,11 +757,23 @@ void PdfRenderer::run(int thread_index) {
 
         cached_response_mutex.unlock();
         pending_render_requests.pop_back();
+        auto* trace = RenderPerformance::get();
+        if (trace) {
+            trace->record("queue", {{"depth", static_cast<int>(pending_render_requests.size())}});
+        }
         pending_requests_mutex.unlock();
         thread_rendering_mutex[thread_index].lock();
         thread_busy_status[thread_index] = true;
 
         if (!is_already_rendered) {
+            const qint64 task_start = trace ? RenderPerformance::now_us() : 0;
+            if (trace) {
+                auto fields = RenderPerformance::request_fields(req);
+                fields.insert("thread", thread_index);
+                fields.insert("queued_us", task_start - req.queued_us);
+                trace->record("task_begin", fields);
+            }
+
             fz_pixmap* rendered_pixmap = nullptr;
             fz_page* page = nullptr;
             fz_device* draw_device = nullptr;
@@ -579,10 +786,12 @@ void PdfRenderer::run(int thread_index) {
                 fz_document* doc = get_document_with_path(thread_index, mupdf_context, req.path);
                 if (req.slice_index == -1) {
                     if (req.should_render_annotations) {
+                        if (trace) trace_whole_page_estimate(mupdf_context, doc, req, thread_index, transform_matrix);
                         rendered_pixmap = fz_new_pixmap_from_page_number(mupdf_context, doc, req.page, transform_matrix, fz_device_rgb(mupdf_context), 0);
                     }
                     else {
                         page = fz_load_page(mupdf_context, doc, req.page);
+                        if (trace) trace_task_estimate(req, thread_index, fz_round_rect(fz_transform_rect(fz_bound_page(mupdf_context, page), transform_matrix)));
                         rendered_pixmap = fz_new_pixmap_from_page_contents(mupdf_context, page, transform_matrix, fz_device_rgb(mupdf_context), 0);
                     }
                 }
@@ -591,6 +800,7 @@ void PdfRenderer::run(int thread_index) {
                     fz_rect rect = fz_bound_page(mupdf_context, page);
 
                     fz_irect bbox = get_index_irect(rect, req.slice_index, transform_matrix, req.num_h_slices, req.num_v_slices);
+                    if (trace) trace_task_estimate(req, thread_index, bbox);
 
                     rendered_pixmap = fz_new_pixmap_with_bbox(mupdf_context, fz_device_rgb(mupdf_context), bbox, nullptr, 0); // todo: use alpha
 
@@ -617,9 +827,12 @@ void PdfRenderer::run(int thread_index) {
             }
             fz_catch(mupdf_context) {
                 failed = true;
+                if (trace) trace->record("task_error", {{"thread", thread_index},
+                    {"discarded_bytes", rendered_pixmap ? pixmap_bytes(rendered_pixmap) : 0}});
                 std::cerr << "Error: could not render page" << std::endl;
             }
 
+            const qint64 render_us = trace ? RenderPerformance::now_us() - task_start : 0;
             bool published = false;
             {
                 // Until publication, the worker owns the pixmap, even if the cache
@@ -627,6 +840,15 @@ void PdfRenderer::run(int thread_index) {
                 std::lock_guard<std::mutex> lock(cached_response_mutex);
                 const int index = get_pending_response_index_with_thread_index(req, thread_index);
                 published = !failed && rendered_pixmap && index >= 0 && !cached_responses[index].invalid;
+                if (trace && !failed && rendered_pixmap) {
+                    auto fields = RenderPerformance::request_fields(req);
+                    fields.insert("bytes", pixmap_bytes(rendered_pixmap));
+                    fields.insert("pixmap", RenderPerformance::token(rendered_pixmap));
+                    fields.insert("thread", thread_index);
+                    fields.insert("duration_us", render_us);
+                    fields.insert("published", published);
+                    trace->record("pixmap_render", fields);
+                }
                 if (published) {
                     cached_responses[index].last_access_time = QDateTime::currentMSecsSinceEpoch();
                     cached_responses[index].pixmap = rendered_pixmap;
@@ -640,12 +862,18 @@ void PdfRenderer::run(int thread_index) {
             if (published) {
                 emit render_advance();
             } else if (rendered_pixmap) {
+                const auto bytes = trace && !failed ? pixmap_bytes(rendered_pixmap) : 0;
+                const QString token = bytes ? RenderPerformance::token(rendered_pixmap) : QString();
                 fz_drop_pixmap(mupdf_context, rendered_pixmap);
+                if (bytes) trace->record("pixmap_drop", {
+                    {"bytes", bytes}, {"thread", thread_index}, {"pixmap", token}, {"reason", "unpublished"},
+                });
             }
+            if (trace) trace->record("task_end", {{"thread", thread_index}});
         }
         thread_rendering_mutex[thread_index].unlock();
         // A busy global queue must not hold up releases owned by this worker.
-        delete_old_pixmaps(thread_index, mupdf_context);
+        delete_old_pixmaps(thread_index, mupdf_context, true);
     }
 }
 
@@ -709,6 +937,7 @@ void PdfRenderer::free_all_resources_for_document(std::wstring doc_path) {
         if (opened_documents.find(index) != opened_documents.end()) {
             fz_document* doc_to_delete = opened_documents[index];
             fz_drop_document(thread_contexts[i], doc_to_delete);
+            trace_render_document("render_document_drop", i, doc_path, doc_to_delete, thread_contexts[i]);
             opened_documents.erase(index);
         }
     }

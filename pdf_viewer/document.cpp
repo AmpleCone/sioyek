@@ -1,4 +1,5 @@
 #include "document.h"
+#include "render_performance.h"
 #include <algorithm>
 #include <thread>
 #include <cmath>
@@ -641,6 +642,10 @@ Document::Document(fz_context* context, std::wstring file_name, DatabaseManager*
     doc(nullptr) {
     last_update_time = QDateTime::currentDateTime();
     should_render_annotations = SHOULD_RENDER_PDF_ANNOTATIONS;
+    if (auto* trace = RenderPerformance::get()) {
+        trace->record("document_object_create", {{"document", RenderPerformance::document_id(file_name)},
+            {"object", RenderPerformance::token(this)}});
+    }
 }
 
 void Document::count_chapter_pages(std::vector<int>& page_counts) {
@@ -997,6 +1002,10 @@ Document::~Document() {
         fz_catch(context) {
             LOG(std::cerr << "Error: could not drop document" << std::endl);
         }
+    }
+    if (auto* trace = RenderPerformance::get()) {
+        trace->record("document_object_destroy", {{"document", RenderPerformance::document_id(file_name)},
+            {"object", RenderPerformance::token(this)}});
     }
 }
 void Document::reload(std::string password) {

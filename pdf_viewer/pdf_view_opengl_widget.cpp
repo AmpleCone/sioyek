@@ -12,6 +12,7 @@
 #include "document.h"
 #include "document_view.h"
 #include "pdf_renderer.h"
+#include "render_performance.h"
 #include "config.h"
 #include "utils.h"
 
@@ -202,9 +203,17 @@ void generate_bezier_with_endpoints_and_velocity(
 
 }
 
+static const NormalizedWindowRect page_viewport({-1.0f, -1.0f, 1.0f, 1.0f});
 static const NormalizedWindowRect page_prefetch_margin({-1.0f, -1.5f, 1.0f, 1.5f});
 // Allow a slice to start before a fast scroll moves it into the viewport.
 static const NormalizedWindowRect reading_slice_lookahead({-1.0f, -2.5f, 1.0f, 2.5f});
+
+static RenderRequestRegion slice_request_region(const NormalizedWindowRect& rect, bool use_lookahead) {
+    if (rects_intersect(rect, page_viewport)) return RenderRequestRegion::Visible;
+    if (rects_intersect(rect, page_prefetch_margin)) return RenderRequestRegion::Margin;
+    if (use_lookahead && rects_intersect(rect, reading_slice_lookahead)) return RenderRequestRegion::Lookahead;
+    return RenderRequestRegion::OutsideMargin;
+}
 
 bool num_slices_for_page_rect(PagelessDocumentRect page_rect, int* h_slices, int* v_slices) {
     /*
@@ -745,10 +754,53 @@ void PdfViewOpenGLWidget::render_scratchpad(QPainter* painter) {
 
 void PdfViewOpenGLWidget::paintGL() {
 
+    if (frame_timing) {
+        const auto framebuffer = std::make_tuple(defaultFramebufferObject(), size(),
+            devicePixelRatioF(), window()->isFullScreen());
+        if (traced_framebuffer != framebuffer) {
+            traced_framebuffer = framebuffer;
+            GLint samples = 0;
+            GLint viewport[4] = {};
+            glGetIntegerv(GL_SAMPLES, &samples);
+            glGetIntegerv(GL_VIEWPORT, viewport);
+            RenderPerformance::get()->record("framebuffer", {
+                {"requested_samples", QSurfaceFormat::defaultFormat().samples()},
+                {"samples", samples}, {"dpr", devicePixelRatioF()},
+                {"width", width()}, {"height", height()},
+                {"pixel_width", viewport[2]}, {"pixel_height", viewport[3]},
+                {"fullscreen", window()->isFullScreen()},
+            });
+        }
+    }
+
     QPainter painter(this);
 
     QColor red_color = QColor::fromRgb(255, 0, 0);
     painter.setPen(red_color);
+
+    if (frame_timing) {
+        auto& timing = *frame_timing;
+        timing.frame_pending = false;
+        if (scratchpad == nullptr && valid_document()) {
+            const FrameTiming::View view{doc(), document_view->get_center_page_number(),
+                document_view->get_offset_x(), document_view->get_offset_y(),
+                document_view->get_zoom_level(), devicePixelRatioF(), size()};
+            if (timing.view != view) {
+                if (!timing.awaiting_clear || timing.view) {
+                    timing.started_us = RenderPerformance::now_us();
+                    timing.navigation = false;
+                    timing.awaiting_clear = true;
+                }
+                timing.view = view;
+            }
+            timing.tracking_paint = true;
+            timing.visible_count = 0;
+            timing.textured_count = 0;
+            timing.exact_count = 0;
+        } else {
+            timing = FrameTiming{};
+        }
+    }
 
     if (scratchpad == nullptr) {
         my_render(&painter);
@@ -757,7 +809,23 @@ void PdfViewOpenGLWidget::paintGL() {
         render_scratchpad(&painter);
     }
 
-    //painter.drawText(-100, -100, "1234567890");
+    if (frame_timing && frame_timing->tracking_paint) {
+        auto& timing = *frame_timing;
+        timing.frame_pending = timing.visible_count > 0;
+        timing.tracking_paint = false;
+    }
+}
+
+void PdfViewOpenGLWidget::begin_performance_navigation(int page, float zoom) {
+    if (!frame_timing) return;
+    auto& timing = *frame_timing;
+    timing = FrameTiming{};
+    timing.started_us = RenderPerformance::now_us();
+    timing.navigation = true;
+    timing.awaiting_clear = true;
+    RenderPerformance::get()->record("navigation", {
+        {"started_us", timing.started_us}, {"page", page + 1}, {"zoom", zoom},
+    });
 }
 
 PdfViewOpenGLWidget::PdfViewOpenGLWidget(DocumentView* document_view, PdfRenderer* pdf_renderer, ConfigManager* config_manager, bool is_helper, QWidget* parent) :
@@ -768,6 +836,32 @@ PdfViewOpenGLWidget::PdfViewOpenGLWidget(DocumentView* document_view, PdfRendere
     is_helper(is_helper)
 {
     creation_time = QDateTime::currentDateTime();
+    if (!is_helper && RenderPerformance::get()) {
+        frame_timing.emplace();
+        connect(this, &QOpenGLWidget::frameSwapped, this, [this]() {
+            auto& timing = *frame_timing;
+            if (!timing.frame_pending) return;
+            timing.frame_pending = false;
+
+            const auto& [document, page, x, y, zoom, dpr, size] = *timing.view;
+            auto* trace = RenderPerformance::get();
+            trace->record("frame_coverage", {
+                {"page", page + 1}, {"zoom", zoom}, {"dpr", dpr}, {"x", x}, {"y", y},
+                {"visible_pieces", timing.visible_count}, {"textured_pieces", timing.textured_count},
+                {"exact_pieces", timing.exact_count},
+            });
+            if (!timing.awaiting_clear || timing.exact_count != timing.visible_count) return;
+            trace->record("clear_frame", {
+                {"started_us", timing.started_us},
+                {"duration_us", RenderPerformance::now_us() - timing.started_us},
+                {"navigation", timing.navigation},
+                {"page", page + 1}, {"zoom", zoom}, {"dpr", dpr},
+                {"width", size.width()}, {"height", size.height()},
+                {"visible_pieces", timing.visible_count},
+            });
+            timing.awaiting_clear = false;
+        });
+    }
 
     QSurfaceFormat format;
 #ifdef SIOYEK_ANDROID
@@ -1064,6 +1158,12 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             continue;
         }
 
+        const bool measure = frame_timing && frame_timing->tracking_paint && !in_overview;
+        const bool measure_visible = measure && rects_intersect(slice_window_rect, page_viewport);
+        const auto region = measure && is_sliced
+            ? slice_request_region(slice_window_rect, use_lookahead)
+            : RenderRequestRegion::Unclassified;
+        bool exact = false;
         GLuint texture = pdf_renderer->find_rendered_page(doc(in_overview)->get_path(),
             page_number,
             doc(in_overview)->should_render_pdf_annotations(),
@@ -1073,7 +1173,15 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             zoom_level,
             devicePixelRatioF(),
             &rendered_width,
-            &rendered_height);
+            &rendered_height,
+            measure_visible ? &exact : nullptr,
+            region);
+
+        if (measure_visible) {
+            ++frame_timing->visible_count;
+            if (texture) ++frame_timing->textured_count;
+            if (exact) ++frame_timing->exact_count;
+        }
 
         if (is_helper && !texture){
             is_helper_waiting_for_render = true;
@@ -1495,7 +1603,9 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
                             document_view->get_zoom_level(),
                             devicePixelRatioF(),
                             nullptr,
-                            nullptr);
+                            nullptr,
+                            nullptr,
+                            is_sliced ? RenderRequestRegion::FuturePage : RenderRequestRegion::Unclassified);
                     }
                 }
             }

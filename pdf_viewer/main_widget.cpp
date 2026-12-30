@@ -78,6 +78,7 @@
 #include "utils.h"
 #include "ui.h"
 #include "pdf_renderer.h"
+#include "render_performance.h"
 #include "document.h"
 #include "document_view.h"
 #include "pdf_view_opengl_widget.h"
@@ -2167,6 +2168,8 @@ void MainWidget::open_document_at_location(const Path& path_,
     std::optional<float> y_loc,
     std::optional<float> zoom_level)
 {
+    opengl_widget->begin_performance_navigation(page, zoom_level.value_or(0.0f));
+
     //save the previous document state
     if (main_document_view) {
         main_document_view->persist();
@@ -9979,6 +9982,10 @@ QJsonObject MainWidget::get_json_state() {
 }
 
 QJsonArray MainWidget::get_all_json_states() {
+    static const bool trace_store = qEnvironmentVariableIntValue("SIOYEK_TRACE_STORE_SNAPSHOTS") == 1;
+    if (trace_store) {
+        if (auto* trace = RenderPerformance::get()) trace->snapshot_store(mupdf_context);
+    }
     QJsonArray result;
     for (auto window : windows) {
         result.append(window->get_json_state());
