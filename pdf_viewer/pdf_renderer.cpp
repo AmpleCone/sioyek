@@ -644,7 +644,8 @@ void PdfRenderer::run(int thread_index) {
             }
         }
         thread_rendering_mutex[thread_index].unlock();
-
+        // A busy global queue must not hold up releases owned by this worker.
+        delete_old_pixmaps(thread_index, mupdf_context);
     }
 }
 
