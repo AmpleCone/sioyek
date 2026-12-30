@@ -836,16 +836,17 @@ int main(int argc, char* args[]) {
     locks.lock = lock_mutex;
     locks.unlock = unlock_mutex;
 
-    fz_context* mupdf_context = fz_new_context(nullptr, &locks, 16 * 1024 * 1024);
+    constexpr size_t bytes_per_mib = 1024 * 1024;
+    const size_t store_limit = static_cast<size_t>(config_manager.get_mupdf_store_size_mib()) * bytes_per_mib;
+    fz_context* mupdf_context = fz_new_context(nullptr, &locks, store_limit);
+    if (!mupdf_context) {
+        std::cerr << "could not create mupdf context" << std::endl;
+        return -1;
+    }
 
     if (!VERBOSE) {
         fz_set_warning_callback(mupdf_context, nullptr, nullptr);
         fz_set_error_callback(mupdf_context, nullptr, nullptr);
-    }
-
-    if (!mupdf_context) {
-        std::cerr << "could not create mupdf context" << std::endl;
-        return -1;
     }
     bool fail = false;
     fz_try(mupdf_context) {

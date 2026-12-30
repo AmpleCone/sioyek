@@ -853,6 +853,8 @@ ConfigManager::ConfigManager(const Path& default_path, const Path& auto_path, co
 
     configs.push_back(ConfigBuilder::intc(L"msaa_samples", &configured_msaa_samples, IntExtras{0, 4})
         .deserializer(startup_int_deserializer<0, 4, 2>).build());
+    configs.push_back(ConfigBuilder::intc(L"mupdf_store_size_mib", &mupdf_store_size_mib, IntExtras{1, 1024})
+        .deserializer(startup_int_deserializer<1, 1024>).build());
 
     auto add_color3 = [&](std::wstring name, float* location){
         configs.push_back(

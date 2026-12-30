@@ -105,12 +105,14 @@ class ConfigManager {
     std::vector<Config> configs;
     int configured_msaa_samples = 0;
     int startup_msaa_samples = 0;
+    int mupdf_store_size_mib = 16;
 
 
     std::vector<Path> user_config_paths;
 
 public:
     int get_startup_msaa_samples() const { return startup_msaa_samples; }
+    int get_mupdf_store_size_mib() const { return mupdf_store_size_mib; }
     Config* get_mut_config_with_name(std::wstring config_name);
 
     ConfigManager(const Path& default_path, const Path& auto_path, const std::vector<Path>& user_paths);
