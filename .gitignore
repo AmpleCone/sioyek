@@ -397,3 +397,6 @@ flake*
 # ctags
 tags
 .vscode
+
+# Local performance runs and isolated deployments
+/.perf/
