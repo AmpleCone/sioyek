@@ -713,7 +713,17 @@ int main(int argc, char* args[]) {
     //    format.setSwapBehavior(QSurfaceFormat::SwapBehavior::SingleBuffer);
     //    format.setSwapInterval(0);
     format.setProfile(QSurfaceFormat::CoreProfile);
-    format.setSamples(0);
+    // Read before QApplication so the global share context and widgets agree.
+    const QByteArray msaa_override = qgetenv("SIOYEK_MSAA_SAMPLES");
+    int msaa_samples = 0;
+    if (msaa_override == "2") {
+        msaa_samples = 2;
+    } else if (msaa_override == "4") {
+        msaa_samples = 4;
+    } else if (!msaa_override.isEmpty() && msaa_override != "0") {
+        qWarning("SIOYEK_MSAA_SAMPLES must be 0, 2, or 4; using 0");
+    }
+    format.setSamples(msaa_samples);
     QSurfaceFormat::setDefaultFormat(format);
 
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts, true);
