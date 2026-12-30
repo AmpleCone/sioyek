@@ -778,7 +778,9 @@ PdfViewOpenGLWidget::PdfViewOpenGLWidget(DocumentView* document_view, PdfRendere
 #endif
     //    format.setSwapBehavior(QSurfaceFormat::SwapBehavior::SingleBuffer);
     //    format.setSwapInterval(0);
-    format.setSamples(0);
+    // QOpenGLWidget uses the sample count for its framebuffer. Its shareable
+    // OpenGL context does not require a multisampled surface.
+    format.setSamples(config_manager->get_startup_msaa_samples());
     format.setProfile(QSurfaceFormat::CoreProfile);
     this->setFormat(format);
 

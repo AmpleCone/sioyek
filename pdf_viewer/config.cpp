@@ -671,6 +671,20 @@ auto color4_deserializer = colorn_deserializer<4>;
 auto color_3_validator = colorn_validator<3>;
 auto color_4_validator = colorn_validator<4>;
 
+template<int Minimum, int Maximum, int Step = 1>
+void* startup_int_deserializer(std::wstringstream& stream, void* result, bool* changed) {
+    int value;
+    if (!(stream >> value) || value < Minimum || value > Maximum || (value - Minimum) % Step != 0) {
+        return nullptr;
+    }
+    stream >> std::ws;
+    if (!stream.eof() && stream.peek() != L'#') return nullptr;
+    auto* setting = static_cast<int*>(result);
+    if (changed) *changed = *setting != value;
+    *setting = value;
+    return setting;
+}
+
 class ConfigBuilder{
 
 private:
@@ -836,6 +850,9 @@ public:
 ConfigManager::ConfigManager(const Path& default_path, const Path& auto_path, const std::vector<Path>& user_paths) {
 
     user_config_paths = user_paths;
+
+    configs.push_back(ConfigBuilder::intc(L"msaa_samples", &configured_msaa_samples, IntExtras{0, 4})
+        .deserializer(startup_int_deserializer<0, 4, 2>).build());
 
     auto add_color3 = [&](std::wstring name, float* location){
         configs.push_back(
@@ -1179,6 +1196,7 @@ ConfigManager::ConfigManager(const Path& default_path, const Path& auto_path, co
     // }
 
     deserialize(nullptr, default_path, auto_path, user_paths);
+    startup_msaa_samples = configured_msaa_samples;
 }
 
 void ConfigManager::persist_config() {
