@@ -7,6 +7,8 @@ param(
     [string] $ComplexPdf,
     [ValidateSet(0.5, 1, 2)] [double] $Scale = 1,
     [ValidateSet(0, 2, 4)] [int] $MsaaSamples,
+    [switch] $LegacyMsaaEnvironment,
+    [ValidateRange(1, 1024)] [int] $MuPdfStoreSizeMiB,
     [ValidateRange(0, [int]::MaxValue)] [int] $CpuPixmapBudgetMiB = 0,
     [switch] $Sliced,
     [switch] $GpuCounters,
@@ -25,6 +27,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $msaaRequested = if ($PSBoundParameters.ContainsKey('MsaaSamples')) { $MsaaSamples }
+$storeRequested = if ($PSBoundParameters.ContainsKey('MuPdfStoreSizeMiB')) { $MuPdfStoreSizeMiB }
 if ($SliceScrollOnly) { $SliceScroll = $true }
 if ($SliceScroll -and !$Sliced) { throw 'Slice scroll scenarios require -Sliced' }
 $lifecycleModes = @($Lifecycle, $LifecycleStress, $LifecycleEviction).Where({ $_.IsPresent }).Count
@@ -149,6 +152,8 @@ $prefs = @(
 )
 if ($Sliced) { $prefs += 'sliced_rendering 1' }
 if ($LifecycleEviction) { $prefs += 'num_cached_pages 1' }
+if ($null -ne $msaaRequested -and !$LegacyMsaaEnvironment) { $prefs += "msaa_samples $msaaRequested" }
+if ($null -ne $storeRequested) { $prefs += "mupdf_store_size_mib $storeRequested" }
 if ($msaaChart) {
     $prefs += 'highlight_color_a 0.06 0.20 0.68', 'highlight_color_b 0.82 0.14 0.16'
 }
@@ -175,6 +180,8 @@ $inputs = Get-FileHash -LiteralPath $inputPaths
     ClientInteractive = [Environment]::UserInteractive
     DisplayScaleFactor = $Scale
     MsaaSamples = $msaaRequested
+    LegacyMsaaEnvironment = [bool] $LegacyMsaaEnvironment
+    MuPdfStoreSizeMiB = $storeRequested
     SlicedOverride = [bool] $Sliced
     CollectGpuCounters = [bool] $GpuCounters
     RenderTrace = [bool] $RenderTrace
@@ -207,7 +214,9 @@ function Start-Sioyek([string[]] $Arguments, [switch] $CaptureOutput, [switch] $
     [void] $info.Environment.Remove('SIOYEK_TRACE_STORE_SNAPSHOTS')
     [void] $info.Environment.Remove('SIOYEK_CPU_PIXMAP_BUDGET_MIB')
     if ($CpuPixmapBudgetMiB) { $info.Environment['SIOYEK_CPU_PIXMAP_BUDGET_MIB'] = [string] $CpuPixmapBudgetMiB }
-    if ($null -ne $msaaRequested) { $info.Environment['SIOYEK_MSAA_SAMPLES'] = [string] $msaaRequested }
+    if ($null -ne $msaaRequested -and $LegacyMsaaEnvironment) {
+        $info.Environment['SIOYEK_MSAA_SAMPLES'] = [string] $msaaRequested
+    }
     if ($TraceViewer) {
         $info.Environment['SIOYEK_RENDER_TRACE'] = $tracePath
         if ($LifecycleStoreSnapshots) { $info.Environment['SIOYEK_TRACE_STORE_SNAPSHOTS'] = '1' }
