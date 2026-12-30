@@ -229,8 +229,8 @@ Private Bytes 表示进程独占的已提交内存，Working Set 是当时驻留
 画质使用独立启动的合成 PDF，分别设置 6、8、12 pt 文字、0.2–1 pt 的斜细线，以及用原生 `.sioyek.drawings` 文件加载的三笔不同粗细和透明度的手写轨迹。同页分别采集普通窗口和全屏帧缓冲 PNG。文字和 PDF 线条先由 MuPDF 栅格化为纹理。[原生手写路径](pdf_viewer/pdf_view_opengl_widget.cpp#L1802) 直接绘制图形并启用多重采样。像素比较分三个固定区域，便于区分 PDF 内容和应用绘制的轮廓。
 
 ```powershell
-./scripts/benchmark-windows.ps1 -Runtime ../sioyek-build/out/run -Executable .perf/stage2-build/msaa-test.exe -PaperPdf ../sioyek-build/out/run/tutorial.pdf -MsaaSamples 2 -RenderTrace -GpuCounters
-./scripts/benchmark-windows.ps1 -Runtime ../sioyek-build/out/run -Executable .perf/stage2-build/msaa-test.exe -MsaaSamples 2 -RenderTrace -QualityOnly
+./scripts/benchmark-windows.ps1 -Runtime ../sioyek-build/out/run -Executable .perf/stage2-build/msaa-test.exe -PaperPdf ../sioyek-build/out/run/tutorial.pdf -MsaaSamples 2 -LegacyMsaaEnvironment -RenderTrace -GpuCounters
+./scripts/benchmark-windows.ps1 -Runtime ../sioyek-build/out/run -Executable .perf/stage2-build/msaa-test.exe -MsaaSamples 2 -LegacyMsaaEnvironment -RenderTrace -QualityOnly
 ./scripts/measure-render-trace.ps1 -Trace <本轮目录>/render-trace.jsonl -Samples <本轮目录>/samples.csv
 ```
 
@@ -462,3 +462,66 @@ Windows 脚本的 `-CpuPixmapBudgetMiB` 会把档位写入运行元数据。对�
 ### 本轮判断
 
 CPU 预算能限制连续高倍率任务的像素峰值，顺序缩放和关窗回落没有出现可归因的收益。压力场景下停在新页后等待清晰画面的代价仍明显，因此保持预算默认关闭，仅在研究分支保留可选实现。Windows Release 首次构建及请求顺序修正后的增量构建均成功。关窗后的纹理留存与 WDDM 专用图形内存差异继续分别记录。GPU 纹理预算、淘汰与验证留到第五阶段 B 的下一轮。 [初版对照汇总](.perf/stage5b-build/comparison-initial.json) · [最终压力和阅读对照汇总](.perf/stage5b-build/comparison.json)
+
+## 生产整合与交付
+
+`custom/optimized` 保留前述四项已经验证的生产改动。整页键与切片范围的修正复用正常显示的像素和纹理路径。未发布 Pixmap 的修复使创建线程负责清理失败或失效的结果。任务间释放保留，因为它让繁忙工作线程也有机会归还 Pixmap。第五阶段 A 已观察到实际释放，峰值收益则随负载和调度变化。本轮发现重命名文档会在 UI 线程借用工作线程的 MuPDF context。空闲和任务间的延迟释放现与该路径共用原有渲染锁，锁住 context 后才进入释放队列，避免两条路径同时使用该 context。文档失效与 GL 上下文重建的其他历史路径仍独立待核查。
+
+| 生产提交 | 交付内容 |
+| --- | --- |
+| `608830f` | `msaa_samples` 为正式设置，接受 0、2、4，默认 0。 |
+| `b89eab6` | `mupdf_store_size_mib` 为正式设置，接受 1–1024 的整数 MiB，默认 16。 |
+| `ba6ddf8` | 用现有渲染锁串行化工作线程的 Pixmap 延迟释放和 UI 文档释放。 |
+| `dcfb82c` | 独立的生产构建与配置说明。 |
+
+配置仍由原有 `ConfigManager` 依次读取默认、自动和用户文件，保留原来的平台路径、覆盖顺序及 `source` 包含语义。非法值保持前一个合法值并走原有配置错误报告。两项设置均需重启。全局 OpenGL 共享上下文的 profile 和 Qt 初始化顺序保持原样。配置加载后，所有窗口的 `QOpenGLWidget` 通过同一份启动快照请求自己的帧缓冲采样数。Qt 为 Widget 的 OpenGL 上下文和多采样帧缓冲处理不同的样本请求，避免提前重复解析配置。Store 上限在创建根 MuPDF context 前以 `size_t` 换算为字节，线程仍共享原有 Store，内存按需占用。 [Qt 多重采样与共享上下文](https://doc.qt.io/qt-6.8/qopenglwidget.html#multisampling) · [Qt Widget 创建上下文的源码](https://codebrowser.dev/qt6/qtbase/src/openglwidgets/qopenglwidget.cpp.html#834)
+
+CPU Pixmap 预算、在途预留和实验调度仍在研究分支的 `c35d40a`，原因是压力场景的明显延迟。GPU 预算与淘汰尚未实现。研究分支通过 `264b2c8` 接收生产提交，`af7e64a` 让测试脚本用正式偏好设置配置新构建，并保留对旧 MSAA 实验二进制的显式复现选项。生产分支没有引入诊断、事件追踪、测试脚本和数据。
+
+### Windows 最终构建与阅读对照
+
+使用同一套 Qt 6.8.2、MSVC v145 x64、Windows SDK 10.0.26100.0 和固定 MuPDF、zlib 依赖分别构建 `2a19ca5` 与 `dcfb82c`。早先的基准部署与用户数据保持原样。最终程序位于 [生产部署](.perf/production-release/sioyek.exe)，可执行文件 SHA-256 为 `455C20D17F5AFA39BA9BEC3C6CC8D9436D5E50FE7215F277155275C6725B2C6D`。隔离测试通过配置文件设置选项，沿用生产二进制和原生显示比例。可复用的测试副本和外部证据在 [交付工具](.perf/delivery-tools/)。
+
+完整基准对照同一数学论文、矢量压力文档、112 页顺序样本、彩底滚动样本，校验值逐项相同。普通窗口 900×700 逻辑像素，全屏 1440×900，默认 MSAA 0、Store 16 MiB 并开启切片。两轮各采样 598 次，均到达第 101 页，并完成缓存往返、100%／200%／400% 缩放、双向滚动、调整尺寸、全屏切换及三次打开和关闭第二窗口。两轮均自行退出，退出码为 0。
+
+| 指标 | 原生产版 `2a19ca5` | 最终生产版 `dcfb82c` |
+| --- | ---: | ---: |
+| Private Bytes 采样峰值 / 系统峰值 Working Set | 933 / 384 MiB | 932 / 376 MiB |
+| 数学论文稳定 Private Bytes / Working Set | 354 / 235 MiB | 354 / 235 MiB |
+| 400% 缩放稳定 Private Bytes / Working Set | 643 / 317 MiB | 642 / 316 MiB |
+| 第三次关窗后 Private Bytes / Working Set | 614 / 313 MiB | 600 / 295 MiB |
+| 全轮最后一个采样点的累计进程 CPU 时间 | 24.16 s | 18.52 s |
+
+稳定内存取各阶段最后五个样本平均值。内存峰值和稳定阅读占用在本对照中接近。累计 CPU 的差别来自一对运行，尚不能归因给本轮配置和锁保护。 [原生产版进程样本](.perf/20261230-165707-9d9337/samples.csv) · [最终生产版进程样本](.perf/20261230-165434-677d6f/samples.csv)
+
+两版在固定时点的 WDDM 快照一致。例如阅读论文时均为 93.9 MiB 专用及 64.6 MiB 共享图形内存，全屏时均为 614.5／108.1 MiB。此轮用进程快照观测默认配置，未把图形计数与进程内存相加。 [原生产版 WDDM 快照](.perf/20261230-165707-9d9337/gpu.csv) · [最终生产版 WDDM 快照](.perf/20261230-165434-677d6f/gpu.csv)
+
+### 画质、配置与功能
+
+两份不包含新增设置的旧式用户配置均正常启动和退出。数学论文、复杂文档、顺序样本 100% 和 400% 的四对稳定画面 PNG 哈希一致，物理帧缓冲为 1800×1400，窗口为 900×700 逻辑像素，对应 DPR 2。另在最终版关闭切片，以 18 ms 指令间隔执行 400% 双向滚动，位置到达预期并正常退出。 [旧式配置原生产版截图](.perf/20261230-170115-45c0c8/frames.csv) · [旧式配置最终版截图](.perf/20261230-170156-5170dc/frames.csv) · [整页快速滚动状态](.perf/20261230-170037-593656/states.jsonl)
+
+最终二进制通过 `prefs_user.config` 分别读取 MSAA 0、2、4 和 Store 16、64、256 MiB。普通窗口与全屏的 MSAA 差异都集中在原生手写区域。相对 0 档，2 档改变 2,541 像素，4 档改变 3,969 像素，PDF 小字与细线区域保持一致。含 8 个非法设置的启动覆盖了奇数采样、非数字后缀、负数、零值、超范围和整数溢出，逐行给出诊断，两张截图均与合法 0 档一致。通过 `source` 在前一行 0 档之后设置 4 档和 Store 128 MiB，截图与直接设 4 档完全一致，证实包含文件的覆盖顺序。 [MSAA 0 截图](.perf/20261230-170236-dbf350/frames.csv) · [MSAA 2 截图](.perf/20261230-170303-3ba52c/frames.csv) · [MSAA 4 截图](.perf/20261230-170330-e7bdbf/frames.csv) · [非法值诊断](.perf/20261230-170356-34688b/viewer-stdout.txt) · [包含文件对照](.perf/20261230-170419-a1303a/frames.csv)
+
+独立功能测试确认概览和内部 PDF 链接都定位到第三页，搜索找到唯一标记词并跳至第三页，SyncTeX 正向搜索也定位到该页。辅助窗口打开后，同一进程的可见顶层窗口从 1 个增至 2 个。检查截图确认双页并排、旋转、PDF 批注开关和 CropBox。裁剪样本外围红色像素未进入画面，中心保留绿色。SyncTeX 反向编辑器联动未纳入此轮。 [状态记录](.perf/20261230-165150-1ae977/states.jsonl) · [功能截图对照](.perf/delivery-tools/feature-contact.png)
+
+单独复验最终版在 400% 下连续跳页后重命名当前打开的测试 PDF。文件确实改名，视图保持第 4 页和 400%，取得清晰截图并正常退出。首次脚本同时传入旧路径，CLI 在执行重命名后还会尝试打开该旧路径。复验向当前窗口发出重命名命令，避免混入一次额外的打开操作。 [快速跳页和重命名状态](.perf/20261230-170628-fa7f5a/states.jsonl) · [重命名后截图](.perf/20261230-170628-fa7f5a/frames.csv)
+
+同一生产构建简短对照 Store 16 和 256 MiB。按顺序打开本地数学论文、从同一论文生成的纯图像扫描版，以及每页含一张大位图的独立 PDF。每份文档在 200% 下打开第 1、2、3 页，再回第 1 页。回页计时从发送导航到读到等待渲染完成后的帧缓冲 PNG，包含进程通信及截图开销。
+
+| 文档 | 16 / 256 MiB 的 Private Bytes 采样峰值 | 16 / 256 MiB 的回页并取得 PNG 用时 |
+| --- | ---: | ---: |
+| 数学论文 | 477 / 477 MiB | 819 / 946 ms |
+| 扫描版 | 560 / 580 MiB | 951 / 967 ms |
+| 图像密集 | 736 / 807 MiB | 3,007 / 1,314 ms |
+
+全轮采样累计 CPU 时间约为 7.91 和 8.03 秒。图像密集样本的单次回页值得复测，无法由此推断其他 PDF 的速度或为日常使用选择更高默认值。上表为进程指标，没有将其当作 Store 实际占用。 [16 MiB 原始数据](.perf/20261230-170440-5478a4/) · [256 MiB 原始数据](.perf/20261230-170530-afa802/)
+
+### 外部桌面采样
+
+在 400% 彩底切片文档中，每个方向发送 70 次移动指令，指令自身间隔设置为 18 ms。每步从桌面读取 195 个像素，应用侧不加载跟踪代码。原生产版有 140 个可归属窗口的样本，最终生产版有 136 个，另外 4 个因窗口归属无法确认而剔除。所有有效样本均读到彩底页，最少有 182 个彩底像素。每步还包括命令传输、截图和取样，两个方向的采样间隔中位数约 84–87 ms。这是可见性抽样，未逐帧统计局部缺纹理或真实呈现帧率。 [原生产版滚动抽样](.perf/20261230-170824-ea76f1/desktop-scroll.csv) · [最终生产版滚动抽样](.perf/20261230-170901-81fc86/desktop-scroll.csv)
+
+另做了 13 次配对打开、翻页和缩放，从发送指令计时到渲染就绪并取得帧缓冲 PNG。原生产版和最终版的中位数分别为 857 和 827 ms，13 对截图逐像素一致。这个指标包含命令通信、等待检测和 PNG 导出。尝试直接识别桌面首帧时，部分画面被遮挡，部分起止图像在采样区域内容不足以区分，仍未取得可靠的配对清晰首帧数据。因此这里报告渲染就绪截图耗时，并保留采样限制。 [原生产版就绪截图计时](.perf/20261230-165317-1eeb62/ready-frames.csv) · [最终生产版就绪截图计时](.perf/20261230-165356-566886/ready-frames.csv) · [交付汇总](.perf/delivery-tools/results.json)
+
+### 平台边界
+
+Windows x64 的交付和测试已经完成。新增配置解析使用标准整数、`size_t` 和原有 Qt 控件，无 Windows 专属渲染逻辑。macOS 与 Apple Silicon 构建沿用原先的 qmake 项目和 `build_mac.sh`，详见 [构建与配置说明](CUSTOM_BUILD.md)。此环境没有实际构建或运行 macOS。正式默认值继续为 MSAA 0、Store 16 MiB，已有的 `sliced_rendering` 等选项继续使用原配置机制。
