@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <vector>
 #include <string>
 #include <mupdf/fitz.h>
@@ -15,6 +16,7 @@
 #include <map>
 
 #include <qobject.h>
+#include <qsize.h>
 #include <qtimer.h>
 
 #include "book.h"
@@ -33,6 +35,8 @@ struct RenderRequest {
     int num_v_slices = 1;
     qint64 queued_us = 0;
     RenderRequestRegion region = RenderRequestRegion::Unclassified;
+    qint64 estimated_pixmap_bytes = 0;
+    bool visible = false;
 };
 
 struct SearchRequest {
@@ -91,6 +95,12 @@ class PdfRenderer : public QObject {
     std::mutex pending_requests_mutex;
     std::mutex search_request_mutex;
     std::mutex cached_response_mutex;
+    // Reservations and completed pixmaps are protected by cached_response_mutex.
+    // Workers decrement deferred bytes after dropping a pixmap on its owner context.
+    const qint64 pixmap_budget_bytes;
+    qint64 reserved_pixmap_bytes = 0;
+    qint64 ready_pixmap_bytes = 0;
+    std::atomic<qint64> deferred_pixmap_bytes{0};
     std::vector<std::mutex> pixmap_drop_mutex;
     std::vector<fz_context*> thread_contexts;
     int num_cached_pages = 5;
@@ -112,6 +122,8 @@ class PdfRenderer : public QObject {
     GLuint try_closest_rendered_page(std::wstring doc_path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height);
     void delete_old_pixmaps(int thread_index, fz_context* mupdf_context, bool between_tasks = false);
     void queue_pixmap_drop(const RenderResponse& response, const char* reason);
+    bool try_reserve_pixmap(const RenderRequest& request);
+    void add_request(RenderRequest request);
     void run(int thread_index);
     void run_search(int thread_index);
     int get_pending_response_index_with_thread_index(const RenderRequest& req, int thread_index);
@@ -130,7 +142,6 @@ public:
     bool is_busy();
     bool is_search_busy();
     //should only be called from the main thread
-    void add_request(std::wstring document_path, int page, bool should_render_annotations, float zoom_level, float display_scale, int index, int num_h_slices, int num_v_slices, RenderRequestRegion region);
     void add_request(std::wstring document_path,
         int page,
         std::wstring term,
@@ -142,7 +153,7 @@ public:
         std::optional<std::pair<int,
         int>> range = {});
 
-    GLuint find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, bool* exact_match = nullptr, RenderRequestRegion region = RenderRequestRegion::Unclassified);
+    GLuint find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, bool* exact_match = nullptr, RenderRequestRegion region = RenderRequestRegion::Unclassified, const QSizeF& document_size = {}, bool visible = false);
     void delete_old_pages(bool force_all = false, bool invalidate_all = false);
     void add_password(std::wstring path, std::string password);
     void debug();

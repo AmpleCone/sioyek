@@ -7,6 +7,7 @@ param(
     [string] $ComplexPdf,
     [ValidateSet(0.5, 1, 2)] [double] $Scale = 1,
     [ValidateSet(0, 2, 4)] [int] $MsaaSamples,
+    [ValidateRange(0, [int]::MaxValue)] [int] $CpuPixmapBudgetMiB = 0,
     [switch] $Sliced,
     [switch] $GpuCounters,
     [switch] $RenderTrace,
@@ -183,6 +184,7 @@ $inputs = Get-FileHash -LiteralPath $inputPaths
     ScrollStepMs = $ScrollStepMs
     SlicePrefetchAblation = $env:SIOYEK_TEST_LIMIT_SLICE_PREFETCH
     Lifecycle = [bool] $Lifecycle
+    CpuPixmapBudgetMiB = $CpuPixmapBudgetMiB
     LifecycleStress = [bool] $LifecycleStress
     LifecycleEviction = [bool] $LifecycleEviction
     LifecycleStoreSnapshots = [bool] $LifecycleStoreSnapshots
@@ -203,6 +205,8 @@ function Start-Sioyek([string[]] $Arguments, [switch] $CaptureOutput, [switch] $
     $info.Environment['QT_FORCE_STDERR_LOGGING'] = '1'
     [void] $info.Environment.Remove('SIOYEK_MSAA_SAMPLES')
     [void] $info.Environment.Remove('SIOYEK_TRACE_STORE_SNAPSHOTS')
+    [void] $info.Environment.Remove('SIOYEK_CPU_PIXMAP_BUDGET_MIB')
+    if ($CpuPixmapBudgetMiB) { $info.Environment['SIOYEK_CPU_PIXMAP_BUDGET_MIB'] = [string] $CpuPixmapBudgetMiB }
     if ($null -ne $msaaRequested) { $info.Environment['SIOYEK_MSAA_SAMPLES'] = [string] $msaaRequested }
     if ($TraceViewer) {
         $info.Environment['SIOYEK_RENDER_TRACE'] = $tracePath

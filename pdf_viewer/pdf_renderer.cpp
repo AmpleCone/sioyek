@@ -4,7 +4,10 @@
 #include <QJsonDocument>
 #include <QOpenGLContext>
 #include <QRegularExpression>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <iterator>
 #include <qdatetime.h>
 
 RenderPerformance::RenderPerformance() : file(qEnvironmentVariable("SIOYEK_RENDER_TRACE")) {
@@ -55,6 +58,30 @@ QJsonObject RenderPerformance::request_fields(const RenderRequest& request) {
 
 static qint64 pixmap_bytes(const fz_pixmap* pixmap) {
     return static_cast<qint64>(pixmap->stride) * pixmap->h;
+}
+
+static qint64 read_pixmap_budget() {
+    bool valid = false;
+    const int mib = qEnvironmentVariableIntValue("SIOYEK_CPU_PIXMAP_BUDGET_MIB", &valid);
+    if (valid && mib >= 0) return static_cast<qint64>(mib) * 1024 * 1024;
+    if (qEnvironmentVariableIsSet("SIOYEK_CPU_PIXMAP_BUDGET_MIB")) {
+        qWarning("SIOYEK_CPU_PIXMAP_BUDGET_MIB must be a nonnegative integer");
+    }
+    return 0;
+}
+
+static qint64 estimate_pixmap_bytes(const RenderRequest& request, const QSizeF& document_size, qint64 fallback) {
+    const double scale = request.zoom_level * request.display_scale;
+    const double width = document_size.width() * scale;
+    const double height = document_size.height() * scale;
+    if (!(width > 0 && height > 0) || !std::isfinite(width) || !std::isfinite(height)) return fallback;
+    const int columns = request.slice_index < 0 ? 1 : request.num_h_slices;
+    const int rows = request.slice_index < 0 ? 1 : request.num_v_slices;
+    // Include pixel rounding and the remainder assigned to the last slice.
+    const double pixel_width = std::ceil((std::ceil(width) + 2) / columns) + columns - 1;
+    const double pixel_height = std::ceil((std::ceil(height) + 2) / rows) + rows - 1;
+    constexpr qint64 max_estimate = qint64{1} << 58;
+    return static_cast<qint64>(std::min(pixel_width * pixel_height * 3, static_cast<double>(max_estimate)));
 }
 
 static QJsonObject texture_fields(const RenderResponse& response, GLuint texture) {
@@ -165,12 +192,16 @@ extern unsigned int CACHE_INVALID_MILIES;
 
 PdfRenderer::PdfRenderer(int num_threads, bool* should_quit_pointer, fz_context* context_to_clone) : context_to_clone(context_to_clone),
 pixmaps_to_drop(num_threads),
+pixmap_budget_bytes(read_pixmap_budget()),
 pixmap_drop_mutex(num_threads),
 thread_rendering_mutex(num_threads),
 thread_contexts(num_threads),
 should_quit_pointer(should_quit_pointer),
 num_threads(num_threads)
 {
+    if (auto* trace = RenderPerformance::get()) {
+        trace->record("cpu_pixmap_budget", {{"limit_bytes", pixmap_budget_bytes}});
+    }
 
     // this interval must be less than cache invalidation time
     garbage_collect_timer.setInterval(1000);
@@ -210,49 +241,41 @@ void PdfRenderer::join_threads()
 }
 
 
-void PdfRenderer::add_request(std::wstring document_path, int page, bool should_render_annotations, float zoom_level, float display_scale, int index, int num_h_slices, int num_v_slices, RenderRequestRegion region) {
-    //fz_document* doc = get_document_with_path(document_path);
-    if (document_path.size() > 0) {
-        RenderRequest req;
-        req.path = document_path;
-        req.page = page;
-        req.zoom_level = zoom_level;
-        req.slice_index = index;
-        req.num_h_slices = num_h_slices;
-        req.num_v_slices = num_v_slices;
-        req.display_scale = display_scale;
-        req.should_render_annotations = should_render_annotations;
-        req.region = region;
+void PdfRenderer::add_request(RenderRequest req) {
+    if (pixmap_budget_bytes && !req.visible && req.estimated_pixmap_bytes > pixmap_budget_bytes) return;
 
-        pending_requests_mutex.lock();
-        // if the zoom level has changed, there is no point in previous requests with a different zoom level
-        for (int i = pending_render_requests.size() - 1; i >= 0; i--) {
-            if (pending_render_requests[i].path == req.path && pending_render_requests[i].page == req.page && (pending_render_requests[i].zoom_level != zoom_level)) {
-                pending_render_requests.erase(pending_render_requests.begin() + i);
-            }
+    std::lock_guard<std::mutex> lock(pending_requests_mutex);
+    // If the zoom changed, queued requests for the old zoom are obsolete.
+    pending_render_requests.erase(std::remove_if(pending_render_requests.begin(), pending_render_requests.end(),
+        [&req](const RenderRequest& queued) {
+            return queued.path == req.path && queued.page == req.page && queued.zoom_level != req.zoom_level;
+        }), pending_render_requests.end());
+
+    const auto duplicate = std::find(pending_render_requests.begin(), pending_render_requests.end(), req);
+    if (duplicate != pending_render_requests.end()) {
+        if (pixmap_budget_bytes && req.visible) {
+            duplicate->visible = true;
+            duplicate->region = req.region;
+            duplicate->estimated_pixmap_bytes = req.estimated_pixmap_bytes;
+            // A fresh paint must outrank older requests, even when reusing one
+            // that was already queued before the user returned to this page.
+            std::rotate(duplicate, std::next(duplicate), pending_render_requests.end());
         }
-        bool should_add = true;
-        for (size_t i = 0; i < pending_render_requests.size(); i++) {
-            if (pending_render_requests[i] == req) {
-                should_add = false;
-            }
-        }
-        if (should_add) {
-            if (RenderPerformance::get()) {
-                req.queued_us = RenderPerformance::now_us();
-            }
-            pending_render_requests.push_back(req);
-        }
-        if (pending_render_requests.size() > (size_t) MAX_PENDING_REQUESTS) {
-            pending_render_requests.erase(pending_render_requests.begin());
-        }
-        if (auto* trace = RenderPerformance::get()) {
-            trace->record("queue", {{"depth", static_cast<int>(pending_render_requests.size())}});
-        }
-        pending_requests_mutex.unlock();
+    } else {
+        if (RenderPerformance::get()) req.queued_us = RenderPerformance::now_us();
+        pending_render_requests.push_back(std::move(req));
     }
-    else {
-        std::wcout << "Error: could not find documnet" << std::endl;
+    if (pending_render_requests.size() > static_cast<size_t>(MAX_PENDING_REQUESTS)) {
+        auto oldest = pending_render_requests.begin();
+        if (pixmap_budget_bytes) {
+            const auto background = std::find_if(oldest, pending_render_requests.end(),
+                [](const RenderRequest& queued) { return !queued.visible; });
+            if (background != pending_render_requests.end()) oldest = background;
+        }
+        pending_render_requests.erase(oldest);
+    }
+    if (auto* trace = RenderPerformance::get()) {
+        trace->record("queue", {{"depth", static_cast<int>(pending_render_requests.size())}});
     }
 }
 void PdfRenderer::add_request(std::wstring document_path,
@@ -290,7 +313,7 @@ void PdfRenderer::add_request(std::wstring document_path,
 
 //should only be called from the main thread
 
-GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, bool* exact_match, RenderRequestRegion region) {
+GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, bool* exact_match, RenderRequestRegion region, const QSizeF& document_size, bool visible) {
     if (exact_match) *exact_match = false;
     //fz_document* doc = get_document_with_path(path);
     if (path.size() > 0) {
@@ -303,6 +326,8 @@ GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_
         req.num_v_slices = num_v_slices;
         req.display_scale = display_scale;
         req.should_render_annotations = should_render_annotations;
+        req.region = region;
+        req.visible = visible;
         cached_response_mutex.lock();
         GLuint result = 0;
         for (auto& cached_resp : cached_responses) {
@@ -322,6 +347,7 @@ GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_
                 }
                 else {
                     glGenTextures(1, &result);
+                    if (!result) break;
                     glBindTexture(GL_TEXTURE_2D, result);
 
                     if (LINEAR_TEXTURE_FILTERING) {
@@ -365,6 +391,7 @@ GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_
 
                     // don't need the pixmap anymore
                     queue_pixmap_drop(cached_resp, "upload");
+                    cached_resp.pixmap = nullptr;
                     cached_resp.texture = result;
 
                 }
@@ -373,13 +400,11 @@ GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_
         }
         cached_response_mutex.unlock();
         if (result == 0) {
-            if (TOUCH_MODE) {
-                if (!no_rerender) {
-                    add_request(path, page, should_render_annotations, zoom_level, display_scale, index, num_h_slices, num_v_slices, region);
+            if (!TOUCH_MODE || !no_rerender) {
+                if (pixmap_budget_bytes) {
+                    req.estimated_pixmap_bytes = estimate_pixmap_bytes(req, document_size, pixmap_budget_bytes);
                 }
-            }
-            else {
-                add_request(path, page, should_render_annotations, zoom_level, display_scale, index, num_h_slices, num_v_slices, region);
+                add_request(std::move(req));
             }
             return try_closest_rendered_page(
                 path,
@@ -656,10 +681,11 @@ fz_document* PdfRenderer::get_document_with_path(int thread_index, fz_context* m
 }
 
 void PdfRenderer::queue_pixmap_drop(const RenderResponse& response, const char* reason) {
+    if (!response.pixmap) return;
     std::lock_guard<std::mutex> lock(pixmap_drop_mutex[response.thread]);
     auto* trace = RenderPerformance::get();
     const qint64 queued_us = trace ? RenderPerformance::now_us() : 0;
-    if (trace && response.pixmap) {
+    if (trace) {
         auto fields = RenderPerformance::request_fields(response.request);
         fields.insert("thread", response.thread);
         fields.insert("pixmap", RenderPerformance::token(response.pixmap));
@@ -668,6 +694,11 @@ void PdfRenderer::queue_pixmap_drop(const RenderResponse& response, const char* 
         trace->record("pixmap_queued_for_drop", fields);
     }
     pixmaps_to_drop[response.thread].push_back({response.pixmap, queued_us});
+    if (pixmap_budget_bytes) {
+        const auto bytes = pixmap_bytes(response.pixmap);
+        ready_pixmap_bytes -= bytes;
+        deferred_pixmap_bytes += bytes;
+    }
 }
 
 void PdfRenderer::delete_old_pixmaps(int thread_index, fz_context* mupdf_context, bool between_tasks) {
@@ -677,10 +708,11 @@ void PdfRenderer::delete_old_pixmaps(int thread_index, fz_context* mupdf_context
         auto* trace = RenderPerformance::get();
         const auto deferred = pixmaps_to_drop[thread_index][i];
         const auto* pixmap = deferred.pixmap;
-        const qint64 bytes = trace && pixmap ? pixmap_bytes(pixmap) : 0;
-        const QString token = bytes ? RenderPerformance::token(pixmap) : QString();
+        const qint64 bytes = (trace || pixmap_budget_bytes) ? pixmap_bytes(pixmap) : 0;
+        const QString token = trace ? RenderPerformance::token(pixmap) : QString();
         fz_try(mupdf_context) {
             fz_drop_pixmap(mupdf_context, deferred.pixmap);
+            if (pixmap_budget_bytes) deferred_pixmap_bytes -= bytes;
             if (trace && bytes) trace->record("pixmap_drop", {
                 {"bytes", bytes}, {"thread", thread_index}, {"pixmap", token},
                 {"release_delay_us", RenderPerformance::now_us() - deferred.queued_us},
@@ -694,6 +726,50 @@ void PdfRenderer::delete_old_pixmaps(int thread_index, fz_context* mupdf_context
     pixmaps_to_drop[thread_index].clear();
     pixmap_drop_mutex[thread_index].unlock();
 }
+
+// Called with cached_response_mutex held, so claims and publications are serialized.
+bool PdfRenderer::try_reserve_pixmap(const RenderRequest& request) {
+    if (!pixmap_budget_bytes) return true;
+
+    const qint64 deferred = deferred_pixmap_bytes.load();
+    const qint64 used = reserved_pixmap_bytes + ready_pixmap_bytes + deferred;
+    const qint64 estimate = request.estimated_pixmap_bytes;
+    const bool oversized = request.visible && used == 0 && estimate > pixmap_budget_bytes;
+    const bool admitted = oversized || estimate <= pixmap_budget_bytes - used;
+    if (admitted) reserved_pixmap_bytes += estimate;
+    if (auto* trace = RenderPerformance::get()) {
+        auto fields = RenderPerformance::request_fields(request);
+        fields.insert("visible", request.visible);
+        fields.insert("estimated_bytes", estimate);
+        fields.insert("reserved_bytes", reserved_pixmap_bytes);
+        fields.insert("ready_bytes", ready_pixmap_bytes);
+        fields.insert("deferred_bytes", deferred);
+        fields.insert("oversized", oversized);
+        trace->record(admitted ? "cpu_pixmap_reserve" : "cpu_pixmap_wait", fields);
+    }
+    if (admitted) return true;
+
+    // Let ongoing work and already queued releases run first. If completed
+    // CPU-only entries are all that prevent a visible request from proceeding,
+    // retire an old one without touching uploaded textures.
+    if (request.visible && reserved_pixmap_bytes == 0 && deferred == 0) {
+        auto victim = cached_responses.end();
+        const unsigned int now = QDateTime::currentMSecsSinceEpoch();
+        for (auto it = cached_responses.begin(); it != cached_responses.end(); ++it) {
+            if (it->pending || it->texture || !it->pixmap) continue;
+            const unsigned int age = now - it->last_access_time;
+            // A recent visible result may still be waiting for its first paint.
+            if (!it->invalid && it->request.visible && age < CACHE_INVALID_MILIES) continue;
+            if (victim == cached_responses.end() || age > now - victim->last_access_time) victim = it;
+        }
+        if (victim != cached_responses.end()) {
+            queue_pixmap_drop(*victim, "cpu_budget");
+            cached_responses.erase(victim);
+        }
+    }
+    return false;
+}
+
 void PdfRenderer::clear_cache() {
     delete_old_pages(false, true);
 }
@@ -703,10 +779,10 @@ void PdfRenderer::run(int thread_index) {
     thread_contexts[thread_index] = mupdf_context;
 
     while (!(*should_quit_pointer)) {
-        pending_requests_mutex.lock();
+        std::unique_lock<std::mutex> pending_lock(pending_requests_mutex);
 
         while (pending_render_requests.size() == 0) {
-            pending_requests_mutex.unlock();
+            pending_lock.unlock();
             cached_response_mutex.lock();
             for (int i = 0; i < cached_responses.size(); i++) {
                 if ((cached_responses[i].thread == thread_index) && (cached_responses[i].texture == 0) && (cached_responses[i].pixmap == nullptr)) {
@@ -719,12 +795,18 @@ void PdfRenderer::run(int thread_index) {
 
             thread_busy_status[thread_index] = false;
             sleep_ms(100);
-            pending_requests_mutex.lock();
+            pending_lock.lock();
         }
         if (*should_quit_pointer) break;
         //cout << "worker thread running ... pending requests: " << pending_render_requests.size() << endl;
 
-        RenderRequest req = pending_render_requests[pending_render_requests.size() - 1];
+        auto selected = std::prev(pending_render_requests.end());
+        if (pixmap_budget_bytes) {
+            const auto visible = std::find_if(pending_render_requests.rbegin(), pending_render_requests.rend(),
+                [](const RenderRequest& queued) { return queued.visible; });
+            if (visible != pending_render_requests.rend()) selected = std::prev(visible.base());
+        }
+        RenderRequest req = *selected;
 
         // if the request is already rendered, just return the previous result
         cached_response_mutex.lock();
@@ -745,6 +827,24 @@ void PdfRenderer::run(int thread_index) {
         }
 
         if (!is_already_rendered) {
+            if (!try_reserve_pixmap(req)) {
+                // A background request may be made again on a later paint.
+                // Keep it queued only when active work can make room for it.
+                const bool discard_prefetch = !req.visible && reserved_pixmap_bytes == 0 &&
+                    deferred_pixmap_bytes.load() == 0;
+                if (discard_prefetch) {
+                    pending_render_requests.erase(selected);
+                    if (auto* trace = RenderPerformance::get()) {
+                        trace->record("queue", {{"depth", static_cast<int>(pending_render_requests.size())}});
+                    }
+                }
+                cached_response_mutex.unlock();
+                pending_lock.unlock();
+                delete_old_pixmaps(thread_index, mupdf_context);
+                thread_busy_status[thread_index] = false;
+                if (!discard_prefetch) sleep_ms(100);
+                continue;
+            }
             RenderResponse resp;
             resp.thread = thread_index;
             resp.request = req;
@@ -756,12 +856,12 @@ void PdfRenderer::run(int thread_index) {
         }
 
         cached_response_mutex.unlock();
-        pending_render_requests.pop_back();
+        pending_render_requests.erase(selected);
         auto* trace = RenderPerformance::get();
         if (trace) {
             trace->record("queue", {{"depth", static_cast<int>(pending_render_requests.size())}});
         }
-        pending_requests_mutex.unlock();
+        pending_lock.unlock();
         thread_rendering_mutex[thread_index].lock();
         thread_busy_status[thread_index] = true;
 
@@ -850,6 +950,10 @@ void PdfRenderer::run(int thread_index) {
                     trace->record("pixmap_render", fields);
                 }
                 if (published) {
+                    if (pixmap_budget_bytes) {
+                        reserved_pixmap_bytes -= req.estimated_pixmap_bytes;
+                        ready_pixmap_bytes += pixmap_bytes(rendered_pixmap);
+                    }
                     cached_responses[index].last_access_time = QDateTime::currentMSecsSinceEpoch();
                     cached_responses[index].pixmap = rendered_pixmap;
                     cached_responses[index].width = rendered_pixmap->w;
@@ -868,6 +972,10 @@ void PdfRenderer::run(int thread_index) {
                 if (bytes) trace->record("pixmap_drop", {
                     {"bytes", bytes}, {"thread", thread_index}, {"pixmap", token}, {"reason", "unpublished"},
                 });
+            }
+            if (!published && pixmap_budget_bytes) {
+                std::lock_guard<std::mutex> lock(cached_response_mutex);
+                reserved_pixmap_bytes -= req.estimated_pixmap_bytes;
             }
             if (trace) trace->record("task_end", {{"thread", thread_index}});
         }

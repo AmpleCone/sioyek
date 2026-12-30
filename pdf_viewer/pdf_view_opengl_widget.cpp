@@ -1159,7 +1159,8 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
         }
 
         const bool measure = frame_timing && frame_timing->tracking_paint && !in_overview;
-        const bool measure_visible = measure && rects_intersect(slice_window_rect, page_viewport);
+        const bool visible = rects_intersect(slice_window_rect, page_viewport);
+        const bool measure_visible = measure && visible;
         const auto region = measure && is_sliced
             ? slice_request_region(slice_window_rect, use_lookahead)
             : RenderRequestRegion::Unclassified;
@@ -1175,7 +1176,9 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             &rendered_width,
             &rendered_height,
             measure_visible ? &exact : nullptr,
-            region);
+            region,
+            QSizeF(slice_document_width, slice_document_height),
+            visible);
 
         if (measure_visible) {
             ++frame_timing->visible_count;
@@ -1523,7 +1526,11 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
                         document_view->get_zoom_level(),
                         devicePixelRatioF(),
                         nullptr,
-                        nullptr);
+                        nullptr,
+                        nullptr,
+                        RenderRequestRegion::Unclassified,
+                        QSizeF(doc()->get_page_width(presentation_page_number + i + 1),
+                            doc()->get_page_height(presentation_page_number + i + 1)));
                 }
             }
             for (int i = 0; i < NUM_PRERENDERED_PREV_SLIDES; i++) {
@@ -1538,7 +1545,11 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
                         document_view->get_zoom_level(),
                         devicePixelRatioF(),
                         nullptr,
-                        nullptr);
+                        nullptr,
+                        nullptr,
+                        RenderRequestRegion::Unclassified,
+                        QSizeF(doc()->get_page_width(presentation_page_number - i - 1),
+                            doc()->get_page_height(presentation_page_number - i - 1)));
                 }
             }
         }
@@ -1605,7 +1616,8 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
                             nullptr,
                             nullptr,
                             nullptr,
-                            is_sliced ? RenderRequestRegion::FuturePage : RenderRequestRegion::Unclassified);
+                            is_sliced ? RenderRequestRegion::FuturePage : RenderRequestRegion::Unclassified,
+                            QSizeF(page_width, page_height));
                     }
                 }
             }

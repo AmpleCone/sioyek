@@ -31,6 +31,9 @@ $release = [Collections.Generic.List[double]]::new()
 $textureCalls = 0; $invalidTextureCalls = 0; $textureCreates = 0; $retireRequests = 0
 $betweenTaskCount = 0; $betweenTaskBytes = 0L
 $unpublishedRenders = 0; $renderCount = 0
+$cpuBudget = $null
+$cpuBudgetReserve = 0; $cpuBudgetWait = 0; $cpuBudgetOversized = 0; $cpuBudgetRetires = 0
+$cpuBudgetPeakClaimed = 0L; $cpuPixmapPeakWithEstimates = 0L
 $point = 0
 $lastStore = $null
 
@@ -62,6 +65,14 @@ foreach ($e in $events) {
         $point++
     }
     switch ($e.event) {
+        'cpu_pixmap_budget' { $cpuBudget = $e.limit_bytes }
+        'cpu_pixmap_reserve' {
+            ++$cpuBudgetReserve
+            if ($e.oversized) { ++$cpuBudgetOversized }
+            $cpuBudgetPeakClaimed = [math]::Max($cpuBudgetPeakClaimed,
+                $e.reserved_bytes + $e.ready_bytes + $e.deferred_bytes)
+        }
+        'cpu_pixmap_wait' { ++$cpuBudgetWait }
         'task_estimate' {
             if ($e.estimated_bytes -gt 0) {
                 $jobs[$e.thread] = @{ Document = $e.document; Zoom = $e.zoom; State = 'EstimatedInFlight'; Bytes = $e.estimated_bytes }
@@ -86,6 +97,7 @@ foreach ($e in $events) {
             }
         }
         'pixmap_queued_for_drop' {
+            if ($e.reason -eq 'cpu_budget') { ++$cpuBudgetRetires }
             $resource = $pixmaps["$($e.thread):$($e.pixmap)"]
             if (!$resource) { throw "Release queue entry has no creation event at $($e.us)" }
             $stock["$($resource.State)Count"]--
@@ -141,6 +153,8 @@ foreach ($e in $events) {
     foreach ($key in $stock.Keys) {
         $peaks[$key] = [math]::Max($peaks[$key], $stock[$key])
     }
+    $cpuPixmapPeakWithEstimates = [math]::Max($cpuPixmapPeakWithEstimates,
+        $stock.EstimatedInFlightBytes + $stock.UnuploadedBytes + $stock.DeferredBytes + $stock.OrphanBytes)
 }
 while ($point -lt $checkpoints.Count) {
     $observations += Capture-Stock $checkpoints[$point]
@@ -152,6 +166,15 @@ $release.Sort()
     Checkpoints = $observations
     RenderCount = $renderCount
     RepeatRenderCount = $renderCount - $renderKeys.Count
+    CpuPixmapPeakWithEstimates = $cpuPixmapPeakWithEstimates
+    CpuBudget = [ordered]@{
+        LimitBytes = $cpuBudget
+        ReserveCount = $cpuBudgetReserve
+        BlockedPollCount = $cpuBudgetWait
+        OversizedVisibleCount = $cpuBudgetOversized
+        RetiredUnuploadedCount = $cpuBudgetRetires
+        PeakClaimedAtAdmissionBytes = $cpuBudgetPeakClaimed
+    }
     UnpublishedRenders = $unpublishedRenders
     TextureCreates = $textureCreates
     TextureRetireRequests = $retireRequests
