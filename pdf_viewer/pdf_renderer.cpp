@@ -567,30 +567,27 @@ void PdfRenderer::run(int thread_index) {
         thread_busy_status[thread_index] = true;
 
         if (!is_already_rendered) {
-
+            fz_pixmap* rendered_pixmap = nullptr;
+            fz_page* page = nullptr;
+            fz_device* draw_device = nullptr;
+            fz_var(rendered_pixmap);
+            fz_var(page);
+            fz_var(draw_device);
+            bool failed = false;
             fz_try(mupdf_context) {
                 fz_matrix transform_matrix = fz_pre_scale(fz_identity, req.zoom_level * req.display_scale, req.zoom_level * req.display_scale);
                 fz_document* doc = get_document_with_path(thread_index, mupdf_context, req.path);
-                fz_pixmap* rendered_pixmap = nullptr;
-
-                //if (AUTO_EMBED_ANNOTATIONS) {
-                //	fz_page* page = fz_load_page(mupdf_context, doc, req.page);
-                //	rendered_pixmap = fz_new_pixmap_from_page_contents(mupdf_context, page, transform_matrix, fz_device_rgb(mupdf_context), 0);
-                //	fz_drop_page(mupdf_context, page);
-                //}
-                //else {
                 if (req.slice_index == -1) {
                     if (req.should_render_annotations) {
                         rendered_pixmap = fz_new_pixmap_from_page_number(mupdf_context, doc, req.page, transform_matrix, fz_device_rgb(mupdf_context), 0);
                     }
                     else {
-                        fz_page* page = fz_load_page(mupdf_context, doc, req.page);
+                        page = fz_load_page(mupdf_context, doc, req.page);
                         rendered_pixmap = fz_new_pixmap_from_page_contents(mupdf_context, page, transform_matrix, fz_device_rgb(mupdf_context), 0);
-                        fz_drop_page(mupdf_context, page);
                     }
                 }
                 else {
-                    fz_page* page = fz_load_page(mupdf_context, doc, req.page);
+                    page = fz_load_page(mupdf_context, doc, req.page);
                     fz_rect rect = fz_bound_page(mupdf_context, page);
 
                     fz_irect bbox = get_index_irect(rect, req.slice_index, transform_matrix, req.num_h_slices, req.num_v_slices);
@@ -598,7 +595,7 @@ void PdfRenderer::run(int thread_index) {
                     rendered_pixmap = fz_new_pixmap_with_bbox(mupdf_context, fz_device_rgb(mupdf_context), bbox, nullptr, 0); // todo: use alpha
 
                     fz_clear_pixmap_with_value(mupdf_context, rendered_pixmap, 0xFF);
-                    fz_device* draw_device = fz_new_draw_device(mupdf_context, transform_matrix, rendered_pixmap);
+                    draw_device = fz_new_draw_device(mupdf_context, transform_matrix, rendered_pixmap);
 
                     if (req.should_render_annotations) {
                         fz_run_page(mupdf_context, page, draw_device, fz_identity, nullptr); // todo: use cookie to report progress
@@ -608,38 +605,42 @@ void PdfRenderer::run(int thread_index) {
                     }
 
                     fz_close_device(mupdf_context, draw_device);
-                    fz_drop_device(mupdf_context, draw_device);
-                    fz_drop_page(mupdf_context, page);
-
                 }
 
                 if (GAMMA != 1.0f) {
                     fz_gamma_pixmap(mupdf_context, rendered_pixmap, GAMMA);
                 }
+            }
+            fz_always(mupdf_context) {
+                fz_drop_device(mupdf_context, draw_device);
+                fz_drop_page(mupdf_context, page);
+            }
+            fz_catch(mupdf_context) {
+                failed = true;
+                std::cerr << "Error: could not render page" << std::endl;
+            }
 
-                RenderResponse resp;
-                resp.thread = thread_index;
-                resp.request = req;
-                resp.texture = 0;
-                resp.invalid = false;
-
-                cached_response_mutex.lock();
-                int index = get_pending_response_index_with_thread_index(req, thread_index);
-                if (index >= 0) {
+            bool published = false;
+            {
+                // Until publication, the worker owns the pixmap, even if the cache
+                // evicted or invalidated the pending response while it was drawing.
+                std::lock_guard<std::mutex> lock(cached_response_mutex);
+                const int index = get_pending_response_index_with_thread_index(req, thread_index);
+                published = !failed && rendered_pixmap && index >= 0 && !cached_responses[index].invalid;
+                if (published) {
                     cached_responses[index].last_access_time = QDateTime::currentMSecsSinceEpoch();
                     cached_responses[index].pixmap = rendered_pixmap;
                     cached_responses[index].width = rendered_pixmap->w;
                     cached_responses[index].height = rendered_pixmap->h;
                     cached_responses[index].pending = false;
+                } else if (index >= 0) {
+                    cached_responses.erase(cached_responses.begin() + index);
                 }
-
-                cached_response_mutex.unlock();
-
-                emit render_advance();
-
             }
-            fz_catch(mupdf_context) {
-                std::cerr << "Error: could not render page" << std::endl;
+            if (published) {
+                emit render_advance();
+            } else if (rendered_pixmap) {
+                fz_drop_pixmap(mupdf_context, rendered_pixmap);
             }
         }
         thread_rendering_mutex[thread_index].unlock();
