@@ -713,17 +713,7 @@ int main(int argc, char* args[]) {
     //    format.setSwapBehavior(QSurfaceFormat::SwapBehavior::SingleBuffer);
     //    format.setSwapInterval(0);
     format.setProfile(QSurfaceFormat::CoreProfile);
-    // Read before QApplication so the global share context and widgets agree.
-    const QByteArray msaa_override = qgetenv("SIOYEK_MSAA_SAMPLES");
-    int msaa_samples = 0;
-    if (msaa_override == "2") {
-        msaa_samples = 2;
-    } else if (msaa_override == "4") {
-        msaa_samples = 4;
-    } else if (!msaa_override.isEmpty() && msaa_override != "0") {
-        qWarning("SIOYEK_MSAA_SAMPLES must be 0, 2, or 4; using 0");
-    }
-    format.setSamples(msaa_samples);
+    format.setSamples(0);
     QSurfaceFormat::setDefaultFormat(format);
 
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts, true);
@@ -846,16 +836,17 @@ int main(int argc, char* args[]) {
     locks.lock = lock_mutex;
     locks.unlock = unlock_mutex;
 
-    fz_context* mupdf_context = fz_new_context(nullptr, &locks, 16 * 1024 * 1024);
+    constexpr size_t bytes_per_mib = 1024 * 1024;
+    const size_t store_limit = static_cast<size_t>(config_manager.get_mupdf_store_size_mib()) * bytes_per_mib;
+    fz_context* mupdf_context = fz_new_context(nullptr, &locks, store_limit);
+    if (!mupdf_context) {
+        std::cerr << "could not create mupdf context" << std::endl;
+        return -1;
+    }
 
     if (!VERBOSE) {
         fz_set_warning_callback(mupdf_context, nullptr, nullptr);
         fz_set_error_callback(mupdf_context, nullptr, nullptr);
-    }
-
-    if (!mupdf_context) {
-        std::cerr << "could not create mupdf context" << std::endl;
-        return -1;
     }
     bool fail = false;
     fz_try(mupdf_context) {

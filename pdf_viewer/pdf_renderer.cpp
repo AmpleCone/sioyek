@@ -702,8 +702,10 @@ void PdfRenderer::queue_pixmap_drop(const RenderResponse& response, const char* 
 }
 
 void PdfRenderer::delete_old_pixmaps(int thread_index, fz_context* mupdf_context, bool between_tasks) {
-    // this function should only be called from the worker thread
-    pixmap_drop_mutex[thread_index].lock();
+    // The worker owns these pixmaps. Exclude the UI's document release path,
+    // which uses the same context while holding the worker's rendering lock.
+    std::lock_guard<std::mutex> context_lock(thread_rendering_mutex[thread_index]);
+    std::lock_guard<std::mutex> drop_lock(pixmap_drop_mutex[thread_index]);
     for (size_t i = 0; i < pixmaps_to_drop[thread_index].size(); i++) {
         auto* trace = RenderPerformance::get();
         const auto deferred = pixmaps_to_drop[thread_index][i];
@@ -724,7 +726,6 @@ void PdfRenderer::delete_old_pixmaps(int thread_index, fz_context* mupdf_context
         }
     }
     pixmaps_to_drop[thread_index].clear();
-    pixmap_drop_mutex[thread_index].unlock();
 }
 
 // Called with cached_response_mutex held, so claims and publications are serialized.

@@ -764,7 +764,7 @@ void PdfViewOpenGLWidget::paintGL() {
             glGetIntegerv(GL_SAMPLES, &samples);
             glGetIntegerv(GL_VIEWPORT, viewport);
             RenderPerformance::get()->record("framebuffer", {
-                {"requested_samples", QSurfaceFormat::defaultFormat().samples()},
+                {"requested_samples", config_manager->get_startup_msaa_samples()},
                 {"samples", samples}, {"dpr", devicePixelRatioF()},
                 {"width", width()}, {"height", height()},
                 {"pixel_width", viewport[2]}, {"pixel_height", viewport[3]},
@@ -872,7 +872,9 @@ PdfViewOpenGLWidget::PdfViewOpenGLWidget(DocumentView* document_view, PdfRendere
 #endif
     //    format.setSwapBehavior(QSurfaceFormat::SwapBehavior::SingleBuffer);
     //    format.setSwapInterval(0);
-    format.setSamples(QSurfaceFormat::defaultFormat().samples());
+    // QOpenGLWidget uses the sample count for its framebuffer. Its shareable
+    // OpenGL context does not require a multisampled surface.
+    format.setSamples(config_manager->get_startup_msaa_samples());
     format.setProfile(QSurfaceFormat::CoreProfile);
     this->setFormat(format);
 
