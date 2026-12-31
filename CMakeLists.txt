@@ -47,6 +47,7 @@ qt_add_executable(sioyek WIN32 MACOSX_BUNDLE
     pdf_viewer/input.cpp pdf_viewer/input.h
     pdf_viewer/main.cpp
     pdf_viewer/main_widget.cpp pdf_viewer/main_widget.h
+    pdf_viewer/main_widget_split.cpp
     pdf_viewer/mysortfilterproxymodel.cpp pdf_viewer/mysortfilterproxymodel.h
     pdf_viewer/new_file_checker.cpp pdf_viewer/new_file_checker.h
     pdf_viewer/path.cpp pdf_viewer/path.h

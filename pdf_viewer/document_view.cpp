@@ -214,7 +214,7 @@ void DocumentView::goto_portal(Portal* link) {
         else {
             auto destination_path = checksummer->get_path(link->dst.document_checksum);
             if (destination_path) {
-                open_document(destination_path.value(), nullptr);
+                open_document(destination_path.value());
                 set_book_state(link->dst.book_state);
             }
         }
@@ -764,7 +764,6 @@ void DocumentView::reset_doc_state() {
 }
 
 void DocumentView::open_document(const std::wstring& doc_path,
-    bool* invalid_flag,
     bool load_prev_state,
     std::optional<OpenedBookState> prev_state,
     bool force_load_dimensions) {
@@ -790,7 +789,7 @@ void DocumentView::open_document(const std::wstring& doc_path,
     //current_document = document_manager->get_document(doc_path);
     current_document = document_manager->get_document(canonical_path);
     //current_document->open();
-    if (!current_document->open(invalid_flag, force_load_dimensions)) {
+    if (!current_document->open(force_load_dimensions)) {
         current_document = nullptr;
     }
 

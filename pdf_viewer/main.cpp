@@ -405,7 +405,7 @@ MainWidget* get_window_with_opened_file_path(const std::wstring& file_path) {
     }
 
     if (file_path.size() > 0) {
-        for (auto window : windows) {
+        for (auto window : MainWidget::reader_panes()) {
             //if (window->doc() && window->doc()->get_path() == file_path) {
 
             if (window->doc()) {
@@ -546,6 +546,7 @@ MainWidget* handle_args(const QStringList& arguments, QLocalSocket* origin=nullp
     MainWidget* target_window = nullptr;
     if (parser->isSet("window-id")) {
         target_window = get_window_with_window_id(parser->value("window-id").toInt());
+        if (target_window) target_window = target_window->active_pane();
     }
     else {
         target_window = get_window_with_opened_file_path(pdf_file_name);
@@ -578,7 +579,7 @@ MainWidget* handle_args(const QStringList& arguments, QLocalSocket* origin=nullp
         windows.push_back(target_window);
     }
     if (target_window == nullptr) {
-        target_window = windows[0];
+        target_window = windows[0]->active_pane();
     }
 
     if (parser->isSet("inverse-search")) {
@@ -606,7 +607,7 @@ MainWidget* handle_args(const QStringList& arguments, QLocalSocket* origin=nullp
     }
 
     // if no file is specified, use the previous file
-    if (pdf_file_name == L"" && (windows[0]->doc() != nullptr)) {
+    if (pdf_file_name == L"" && target_window->doc() != nullptr) {
         if (target_window->doc()) {
             pdf_file_name = target_window->doc()->get_path();
         }
@@ -658,6 +659,8 @@ MainWidget* handle_args(const QStringList& arguments, QLocalSocket* origin=nullp
 }
 
 void focus_on_widget(QWidget* widget) {
+    widget->setFocus();
+    widget = widget->window();
 #ifdef Q_OS_WIN
     widget->activateWindow();
 #else
@@ -892,7 +895,7 @@ int main(int argc, char* args[]) {
 #ifndef SIOYEK_ANDROID
     guard.on_delete = std::move([&](QLocalSocket* deleted_socket) {
         if (windows.size() > 0) {
-            windows[0]->on_socket_deleted(deleted_socket);
+            for (auto pane : MainWidget::reader_panes()) pane->on_socket_deleted(deleted_socket);
         }
         //main_widget->on_socket_deleted(deleted_socket);
         });
@@ -920,7 +923,7 @@ int main(int argc, char* args[]) {
                 }
                 else if (windows.size() > 0) {
                     //windows[0]->activateWindow();
-                    focus_on_widget(windows[0]);
+                    focus_on_widget(windows[0]->active_pane());
                 }
             }
             });

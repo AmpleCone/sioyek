@@ -15,6 +15,7 @@
 #include <qjsondocument.h>
 #include <qmainwindow.h>
 #include <QElapsedTimer>
+#include <QPointer>
 
 #include "book.h"
 #include "input.h"
@@ -28,6 +29,7 @@ class QLocalSocket;
 class QLineEdit;
 class QTextEdit;
 class QTimer;
+class QSplitter;
 class QDragEvent;
 class QDropEvent;
 class QScrollBar;
@@ -375,6 +377,8 @@ public:
     // being invalid could be a latex document that is changed since being loaded). This just means that
     // the current drawing of MainWidget is not correct (for example due to moving vertically)
     bool is_render_invalidated = false;
+    Document* observed_document_ = nullptr;
+    unsigned observed_render_revision_ = 0;
 
     // determines if the UI is invalid and needs to be updated
     // this can be the case for example when updating the search progress
@@ -460,7 +464,33 @@ public:
     void handle_click(WindowPos pos);
 
     void update_selected_bookmark_font_size();
-    //bool eventFilter(QObject* obj, QEvent* event) override;
+    bool eventFilter(QObject* obj, QEvent* event) override;
+
+    MainWidget* split_owner_ = nullptr;
+    QSplitter* pdf_splitter_ = nullptr;
+    QPointer<MainWidget> split_pane_;
+    QPointer<MainWidget> focused_pane_;
+    QLabel* split_focus_indicator_ = nullptr;
+    std::optional<DocumentViewState> split_companion_;
+    bool split_companion_was_first_ = false;
+    double split_fractions_[2] = {0.5, 0.5};
+    bool resizing_split_ = false;
+    bool linked_navigation_ = false;
+    bool replaying_linked_navigation_ = false;
+
+    MainWidget* split_owner() { return split_owner_ ? split_owner_ : this; }
+    MainWidget* active_pane();
+    MainWidget* secondary_pane() const { return split_pane_.data(); }
+    void toggle_split(Qt::Orientation orientation = Qt::Horizontal);
+    void focus_split_pane(int side);
+    void update_split_focus();
+    void resize_split_preserving_zoom(const std::function<void()>& resize);
+    void adjust_split_divider(int steps, Qt::Orientation orientation);
+    void swap_split_panes();
+    void toggle_linked_navigation();
+    void mirror_split_navigation(Command* command);
+    void restore_split_geometry();
+    static std::vector<MainWidget*> reader_panes();
     void set_command_textbox_text(const std::wstring& txt);
     void change_selected_highlight_type(char new_type);
     void change_selected_bookmark_text(const std::wstring& new_text);
@@ -865,7 +895,7 @@ public:
     std::optional<std::wstring> get_overview_paper_name();
     std::optional<AbsoluteRect> get_overview_source_rect();
 
-    void open_document(const std::wstring& doc_path, bool* invalid_flag, bool load_prev_state = true, std::optional<OpenedBookState> prev_state = {}, bool foce_load_dimensions = false);
+    void open_document(const std::wstring& doc_path, bool load_prev_state, std::optional<OpenedBookState> prev_state, bool force_load_dimensions);
     void finish_pending_download_portal(std::wstring download_paper_name, std::wstring downloaded_file_path);
 
     std::optional<Portal> get_portal_under_absolute_pos(AbsoluteDocumentPos abspos, int* index=nullptr);

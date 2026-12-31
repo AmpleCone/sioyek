@@ -91,6 +91,8 @@
 
 #include "main_widget.h"
 
+#include <QSplitter>
+
 #ifdef SIOYEK_ANDROID
 #include <QtCore/private/qandroidextras_p.h>
 #endif
@@ -484,14 +486,14 @@ public:
 void MainWidget::resizeEvent(QResizeEvent* resize_event) {
     QWidget::resizeEvent(resize_event);
 
-    main_window_width = size().width();
-    main_window_height = size().height();
+    main_window_width = pdf_splitter_ ? central_widget->width() : width();
+    main_window_height = pdf_splitter_ ? central_widget->height() : height();
 
     if (scratchpad) {
         scratchpad->on_view_size_change(resize_event->size().width(), resize_event->size().height());
         invalidate_render();
     }
-    if (main_document_view->get_is_auto_resize_mode()) {
+    if (!split_owner()->resizing_split_ && main_document_view->get_is_auto_resize_mode()) {
         main_document_view->fit_to_page_width();
         main_document_view->set_offset_y(main_window_height / 2 / main_document_view->get_zoom_level());
     }
@@ -536,7 +538,7 @@ void MainWidget::resizeEvent(QResizeEvent* resize_event) {
     if (draw_controls_) {
         QCoreApplication::postEvent(get_draw_controls(), resize_event->clone());
     }
-    if (RESIZE_COMMAND.size() > 0) {
+    if (!split_owner()->resizing_split_ && RESIZE_COMMAND.size() > 0) {
         execute_macro_if_enabled(RESIZE_COMMAND);
     }
 
@@ -855,16 +857,18 @@ void MainWidget::update_text_selection(AbsoluteDocumentPos abs_mpos) {
 
 void MainWidget::persist(bool persist_drawings) {
     main_document_view->persist(persist_drawings);
+    if (split_owner_) return;
 
     if (RESTORE_ALL_WINDOWS_ON_STARTUP) {
         std::ofstream last_path_file(last_opened_file_address_path.get_path_utf8());
         for (auto window : windows) {
-            if (window->main_document_view->get_document()) {
-                window->main_document_view->persist(persist_drawings);
+            auto pane = window->active_pane();
+            if (pane->doc()) {
+                pane->main_document_view->persist(persist_drawings);
                 QByteArray geom = window->saveGeometry();
                 std::string geom_hex = geom.toHex().constData();
                 last_path_file << "[window] " << geom_hex << "\n";
-                std::string tabs_str = utf8_encode(window->get_current_tabs_file_names());
+                std::string tabs_str = utf8_encode(pane->get_current_tabs_file_names());
                 last_path_file << tabs_str;
                 if (!tabs_str.empty() && tabs_str.back() != '\n') {
                     last_path_file << "\n";
@@ -876,11 +880,11 @@ void MainWidget::persist(bool persist_drawings) {
     else {
         // write the address of the current document in a file so that the next time
         // we launch the application, we open this document
-        if (main_document_view->get_document()) {
+        if (active_pane()->doc()) {
             std::ofstream last_path_file(last_opened_file_address_path.get_path_utf8());
 
             //std::string encoded_file_name_str = utf8_encode(main_document_view->get_document()->get_path());
-            std::string encoded_file_name_str = utf8_encode(get_current_tabs_file_names());
+            std::string encoded_file_name_str = utf8_encode(active_pane()->get_current_tabs_file_names());
             last_path_file << encoded_file_name_str.c_str() << std::endl;
             last_path_file.close();
         }
@@ -918,6 +922,10 @@ MainWidget::MainWidget(fz_context* mupdf_context,
     should_quit(should_quit_ptr),
     command_manager(command_manager)
 {
+#ifndef SIOYEK_ANDROID
+    split_owner_ = qobject_cast<MainWidget*>(parent);
+    if (split_owner_) setWindowFlags(Qt::Widget);
+#endif
     movement_timer.start();
     //main_widget->quickWindow()->setGraphicsApi(QSGRendererInterface::OpenGL);
     //quickWindow()->setGraphicsApi(QSGRendererInterface::OpenGL);
@@ -927,12 +935,13 @@ MainWidget::MainWidget(fz_context* mupdf_context,
 
     setMouseTracking(true);
     setAcceptDrops(true);
-    setAttribute(Qt::WA_DeleteOnClose);
+    setAttribute(Qt::WA_DeleteOnClose, !split_owner_);
     setAttribute(Qt::WA_AcceptTouchEvents);
 
 
     central_widget = new QWidget(this);
     central_widget->setMouseTracking(true);
+    central_widget->installEventFilter(this);
 
     inverse_search_command = INVERSE_SEARCH_COMMAND;
     this->pdf_renderer = pdf_renderer;
@@ -1226,7 +1235,7 @@ MainWidget::MainWidget(fz_context* mupdf_context,
                 persist();
             }
         }
-        if (!PERIODIC_COMMANDS.empty()){
+        if (!split_owner_ && !PERIODIC_COMMANDS.empty()){
             QStringList periodic_commands = QString::fromStdWString(PERIODIC_COMMANDS).split(";");
             for (const auto& cmd : periodic_commands) {
                 execute_macro_if_enabled(cmd.toStdWString());
@@ -1247,6 +1256,14 @@ MainWidget::MainWidget(fz_context* mupdf_context,
             if (main_document_view->needs_refill && doc()->can_use_highlights()){
                 main_document_view->fill_cached_virtual_rects(true);
             }
+        }
+
+        Document* current = doc();
+        const unsigned revision = current ? current->get_render_revision() : 0;
+        if (current != observed_document_ || revision != observed_render_revision_) {
+            observed_document_ = current;
+            observed_render_revision_ = revision;
+            invalidate_render();
         }
 
         if (opengl_widget->has_synctex_timed_out()) {
@@ -1285,9 +1302,9 @@ MainWidget::MainWidget(fz_context* mupdf_context,
                         pop_all_widgets();
                         doc->reload();
                         // update all the main_widgets that are using this document
-                        for (auto window : windows) {
+                        this->pdf_renderer->clear_cache();
+                        for (auto window : reader_panes()) {
                             if (window->doc() == doc) {
-                                window->pdf_renderer->clear_cache();
                                 window->main_document_view->fill_cached_virtual_rects(true);
                                 window->invalidate_render();
                             }
@@ -1361,6 +1378,7 @@ MainWidget::MainWidget(fz_context* mupdf_context,
 
 #ifdef Q_OS_MACOS
     // only apply titlebar menu if the user has specifically changed it in settings
+    if (!split_owner_) {
     if (MACOS_TITLEBAR_COLOR[0] >= 0){
         changeTitlebarColor(winId(), MACOS_TITLEBAR_COLOR[0], MACOS_TITLEBAR_COLOR[1], MACOS_TITLEBAR_COLOR[2], 1.0f);
     }
@@ -1371,6 +1389,7 @@ MainWidget::MainWidget(fz_context* mupdf_context,
     menu_bar = create_main_menu_bar();
     setMenuBar(menu_bar);
     menu_bar->stackUnder(text_command_line_edit_container);
+    }
 #endif
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
@@ -1386,6 +1405,10 @@ MainWidget::~MainWidget() {
         get_tts()->stop();
     }
     validation_interval_timer->stop();
+    auto split_pane = split_pane_.data();
+    split_pane_.clear();
+    focused_pane_.clear();
+    delete split_pane;
     remove_self_from_windows();
 
     if (tts) {
@@ -1402,23 +1425,15 @@ MainWidget::~MainWidget() {
         delete available_async_engines[i];
     }
 
-    // todo: use a reference counting pointer for document so we can delete main_doc
-    // and helper_doc in DocumentView's destructor, not here.
-    // ideally this function should just become:
-    //		delete main_document_view;
-    //		if(helper_document_view != main_document_view) delete helper_document_view;
-    if (main_document_view != nullptr) {
-        //Document* main_doc = main_document_view->get_document();
-        //if (main_doc != nullptr) delete main_doc;
+    delete helper_opengl_widget_;
+    helper_opengl_widget_ = nullptr;
+    delete opengl_widget;
+    opengl_widget = nullptr;
+    delete main_document_view;
+    main_document_view = nullptr;
 
-        //Document* helper_doc = nullptr;
-        //if (helper_document_view != nullptr) {
-        //    helper_doc = helper_document_view->get_document();
-        //}
-        //if (helper_doc != nullptr && helper_doc != main_doc) delete helper_doc;
-    }
-
-    if (helper_document_view_ != nullptr && helper_document_view_ != main_document_view) {
+    // DocumentManager owns the shared documents.
+    if (helper_document_view_ != nullptr) {
         delete helper_document_view();
         helper_document_view_ = nullptr;
     }
@@ -2089,7 +2104,7 @@ void MainWidget::open_document(const std::wstring& path, std::optional<float> of
     }
 
     main_document_view->on_view_size_change(main_window_width, main_window_height);
-    main_document_view->open_document(path, &this->is_render_invalidated);
+    main_document_view->open_document(path);
     if (!doc()){
         // failed to open document
         return;
@@ -2151,6 +2166,8 @@ void MainWidget::open_document(const std::wstring& path, std::optional<float> of
         update_scrollbar();
     }
 
+    if (split_owner()->split_pane_) split_owner()->update_split_focus();
+
     // save current session
     if (FAIL_SAFE_AUTO_SAVE_SESSION) {
         persist(true);
@@ -2173,7 +2190,7 @@ void MainWidget::open_document_at_location(const Path& path_,
     }
     std::wstring path = path_.get_path();
 
-    open_document(path, &this->is_render_invalidated, true, {}, true);
+    open_document(path, true, {}, true);
     bool has_document = main_document_view_has_document();
 
     if (has_document) {
@@ -2878,7 +2895,7 @@ void MainWidget::update_current_history_index() {
 void MainWidget::set_main_document_view_state(DocumentViewState new_view_state) {
 
     if ((!main_document_view_has_document()) || (main_document_view->get_document()->get_path() != new_view_state.document_path)) {
-        open_document(new_view_state.document_path, &this->is_ui_invalidated);
+        open_document(new_view_state.document_path);
 
         //setwindowtitle(qstring::fromstdwstring(new_view_state.document_path));
     }
@@ -3278,6 +3295,7 @@ void MainWidget::handle_triple_click(AbsoluteDocumentPos mouse_abspos) {
 }
 
 void MainWidget::mousePressEvent(QMouseEvent* mevent) {
+    if (split_owner()->split_pane_) setFocus(Qt::MouseFocusReason);
     bool is_shift_pressed = QGuiApplication::keyboardModifiers().testFlag(Qt::KeyboardModifier::ShiftModifier);
     bool is_control_pressed = QGuiApplication::keyboardModifiers().testFlag(Qt::KeyboardModifier::ControlModifier);
     bool is_command_pressed = QGuiApplication::keyboardModifiers().testFlag(Qt::KeyboardModifier::MetaModifier);
@@ -3850,7 +3868,7 @@ bool MainWidget::overview_under_pos(WindowPos pos) {
     if (portal) {
         Document* dst_doc = document_manager->get_document_with_checksum(portal.value().dst.document_checksum);
         if (dst_doc) {
-            dst_doc->open(&is_render_invalidated, true);
+            dst_doc->open(true);
 
             dst_doc->load_page_dimensions(true);
             selected_portal_index = portal_index;
@@ -4539,7 +4557,6 @@ QRect MainWidget::get_helper_window_rect() {
 }
 
 void MainWidget::open_document(const std::wstring& doc_path,
-    bool* invalid_flag,
     bool load_prev_state,
     std::optional<OpenedBookState> prev_state,
     bool force_load_dimensions) {
@@ -4549,7 +4566,7 @@ void MainWidget::open_document(const std::wstring& doc_path,
         main_document_view->persist();
     }
 
-    main_document_view->open_document(doc_path, invalid_flag, load_prev_state, prev_state, force_load_dimensions);
+    main_document_view->open_document(doc_path, load_prev_state, prev_state, force_load_dimensions);
 
     if (doc()) {
         document_manager->add_tab(doc()->get_path());
@@ -4588,7 +4605,7 @@ void MainWidget::dropEvent(QDropEvent* event)
 //#endif
         //handle_args(QStringList() << QApplication::applicationFilePath() << QString::fromStdWString(path));
         push_state();
-        open_document(path, &is_render_invalidated);
+        open_document(path, true, {}, false);
     }
 }
 // #endif
@@ -4717,7 +4734,7 @@ void MainWidget::on_new_paper_added(const std::wstring& file_path) {
         dst_view_state.book_state.offset_y = 0;
         dst_view_state.book_state.zoom_level = 1;
         Document* new_doc = document_manager->get_document(file_path);
-        new_doc->open(nullptr, false, "", true);
+        new_doc->open(false, "", true);
         PagelessDocumentRect first_page_rect = new_doc->get_page_rect_no_cache(0);
         document_manager->free_document(new_doc);
 
@@ -4762,7 +4779,7 @@ void MainWidget::handle_link_click(const PdfLink& link) {
 
                 Document* linked_doc = document_manager->get_document(linked_file_path.get_path());
                 if (!linked_doc->doc) {
-                    linked_doc->open(nullptr);
+                    linked_doc->open();
                 }
 
                 if (linked_doc && linked_doc->doc) {
@@ -4857,13 +4874,20 @@ std::wstring MainWidget::get_window_configuration_string() {
 }
 
 void MainWidget::handle_close_event() {
+    if (split_owner_) return;
     save_auto_config();
 #ifndef SIOYEK_ANDROID
+    if (split_pane_ && split_pane_->doc() != doc()) split_pane_->main_document_view->persist(true);
     persist(true);
+    if (split_pane_ && active_pane() != this) active_pane()->main_document_view->persist(true);
 #endif
 
     // we need to delete this here (instead of destructor) to ensure that application
     // closes immediately after the main window is closed
+    if (split_pane_ && split_pane_->helper_opengl_widget_) {
+        delete split_pane_->helper_opengl_widget_;
+        split_pane_->helper_opengl_widget_ = nullptr;
+    }
     if (helper_opengl_widget_){
         delete helper_opengl_widget_;
         helper_opengl_widget_ = nullptr;
@@ -5090,9 +5114,15 @@ void MainWidget::set_inverse_search_command(const std::wstring& new_command) {
 }
 
 void MainWidget::focusInEvent(QFocusEvent* ev) {
+    auto owner = split_owner();
+    if (owner->split_pane_) {
+        if (owner->active_pane() != this) input_handler->reset_key_sequence();
+        owner->focused_pane_ = this;
+        owner->update_split_focus();
+    }
     int index = -1;
     for (size_t i = 0; i < windows.size(); i++) {
-        if (windows[i] == this) {
+        if (windows[i] == owner) {
             index = i;
             break;
         }
@@ -5114,6 +5144,10 @@ void MainWidget::toggle_statusbar() {
 }
 
 void MainWidget::toggle_titlebar() {
+    if (split_owner_) {
+        split_owner_->toggle_titlebar();
+        return;
+    }
 
     Qt::WindowFlags flags = windowFlags();
     if (flags.testFlag(Qt::WindowTitleHint)) {
@@ -6736,7 +6770,7 @@ void MainWidget::handle_overview_to_portal() {
             if (destination_path) {
                 Document* doc = document_manager->get_document(destination_path.value());
                 if (doc) {
-                    doc->open(&is_render_invalidated, true);
+                    doc->open(true);
                     overview_state.absolute_offset_y = portal.dst.book_state.offset_y;
                     overview_state.doc = doc;
                     set_overview_page(overview_state);
@@ -6800,7 +6834,7 @@ void MainWidget::synchronize_pending_link() {
 }
 
 void MainWidget::refresh_all_windows() {
-    for (auto window : windows) {
+    for (auto window : reader_panes()) {
         window->invalidate_ui();
     }
 }
@@ -8733,7 +8767,7 @@ void MainWidget::handle_goto_loaded_document() {
             }
             for (auto window : windows) {
                 if (window->doc() && window->doc()->get_path() == *path) {
-                    if (window != this) {
+                    if (window != split_owner()) {
                         window->close();
                     }
                 }
@@ -9479,7 +9513,7 @@ void MainWidget::handle_overview_to_ruler_portal() {
         for (auto candid : candidates) {
             SmartViewCandidate smc;
             smc.doc = document_manager->get_document_with_checksum(candid.dst.document_checksum);
-            smc.doc->open(&is_render_invalidated, true);
+            smc.doc->open(true);
             smc.source_rect = candid.get_rectangle();
             smc.target_pos = AbsoluteDocumentPos{ 0, candid.dst.book_state.offset_y };
             smart_view_candidates.push_back(smc);
@@ -9863,6 +9897,18 @@ void MainWidget::on_socket_deleted(QLocalSocket* deleted_socket) {
 
 QJsonObject MainWidget::get_json_state() {
     QJsonObject result;
+    if (split_owner()->split_pane_) {
+        result["pane_index"] = split_owner_ ? 1 : 0;
+        result["active_pane"] = split_owner()->active_pane() == this;
+        result["zoom"] = dv()->get_zoom_level();
+        if (!split_owner_ && split_pane_) {
+            result["secondary_pane"] = split_pane_->get_json_state();
+            result["split_layout"] = pdf_splitter_->orientation() == Qt::Vertical ? "vertical" : "horizontal";
+            const auto sizes = pdf_splitter_->sizes();
+            if (sizes.size() == 2) result["split_sizes"] = QJsonArray{sizes[0], sizes[1]};
+            result["linked_navigation"] = linked_navigation_;
+        }
+    }
     if (doc()) {
         result["document_path"] = QString::fromStdWString(doc()->get_path());
         result["document_checksum"] = QString::fromStdString(doc()->get_checksum());
@@ -10262,8 +10308,14 @@ void MainWidget::show_touch_settings_menu() {
 
 void MainWidget::free_document(Document* doc) {
 
-    if ((helper_document_view_ != nullptr) && helper_document_view_->get_document() == doc) {
-        helper_document_view()->set_null_document();
+    for (auto pane : reader_panes()) {
+        if (pane->doc() == doc) {
+            pane->opengl_widget->on_document_view_reset();
+            pane->main_document_view->set_null_document();
+            pane->invalidate_render();
+        }
+        auto helper = pane->helper_document_view_;
+        if (helper && helper->get_document() == doc) helper->set_null_document();
     }
 
     document_manager->free_document(doc);
@@ -10366,18 +10418,17 @@ void MainWidget::handle_rename(std::wstring new_name) {
 
 void MainWidget::get_document_views_referencing_doc(std::wstring doc_path, std::vector<DocumentView*>& document_views, std::vector<MainWidget*>& corresponding_widgets, std::vector<bool>& is_helper){
 
-    for (auto window : windows) {
-        if (window->doc()) {
-            if (window->doc()->get_path() == doc_path) {
-                document_views.push_back(window->main_document_view);
-                corresponding_widgets.push_back(window);
-                is_helper.push_back(false);
-            }
-            if (window->helper_document_view_ && window->helper_document_view()->get_document() && (window->helper_document_view()->get_document()->get_path() == doc_path)) {
-                document_views.push_back(window->main_document_view);
-                corresponding_widgets.push_back(window);
-                is_helper.push_back(true);
-            }
+    for (auto pane : reader_panes()) {
+        if (pane->doc() && pane->doc()->get_path() == doc_path) {
+            document_views.push_back(pane->main_document_view);
+            corresponding_widgets.push_back(pane);
+            is_helper.push_back(false);
+        }
+        auto helper = pane->helper_document_view_;
+        if (helper && helper->get_document() && helper->get_document()->get_path() == doc_path) {
+            document_views.push_back(helper);
+            corresponding_widgets.push_back(pane);
+            is_helper.push_back(true);
         }
     }
 }
@@ -10394,7 +10445,8 @@ void MainWidget::document_views_open_path(const std::vector<DocumentView*>& docu
 
     for (int i = 0; i < document_views.size(); i++) {
         if (is_helpers[i]) {
-            document_views[i]->open_document(new_path, &main_widgets[i]->is_render_invalidated);
+            document_views[i]->open_document(new_path);
+            main_widgets[i]->invalidate_render();
         }
         else{
             main_widgets[i]->open_document(new_path);
@@ -11887,13 +11939,13 @@ void MainWidget::set_state(QJsonObject state) {
 
 
     if (state.contains("document_path")) {
-        main_document_view->open_document(state["document_path"].toString().toStdWString(), &this->is_render_invalidated);
+        main_document_view->open_document(state["document_path"].toString().toStdWString());
     }
 
     if (state.contains("document_checksum")) {
         std::optional<std::wstring> path = document_manager->get_path_from_hash(state["document_checksum"].toString().toStdString());
         if (path.has_value()) {
-            main_document_view->open_document(path.value(), &this->is_render_invalidated);
+            main_document_view->open_document(path.value());
         }
     }
 

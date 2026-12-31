@@ -4381,7 +4381,7 @@ public:
     static inline const std::string hname = "Toggle fullscreen mode";
     ToggleFullscreenCommand(MainWidget* w) : Command(cname, w) {};
     void perform() {
-        widget->toggle_fullscreen();
+        widget->split_owner()->toggle_fullscreen();
     }
 
     bool requires_document() { return false; }
@@ -4393,7 +4393,7 @@ public:
     static inline const std::string hname = "Maximize window";
     MaximizeCommand(MainWidget* w) : Command(cname, w) {};
     void perform() {
-        widget->maximize_window();
+        widget->split_owner()->maximize_window();
     }
 
     bool requires_document() { return false; }
@@ -4790,10 +4790,63 @@ public:
     CloseWindowCommand(MainWidget* w) : Command(cname, w) {};
 
     void perform() {
-        widget->close();
+        widget->split_owner()->close();
     }
 
     bool requires_document() { return false; }
+};
+
+// Pane commands adapted from mxksm/sioyek-app (GPL-3.0).
+template<bool Vertical> class ToggleSplitCommand : public Command {
+public:
+    static inline const std::string cname = Vertical ? "toggle_horizontal_split" : "toggle_split";
+    static inline const std::string hname = Vertical ? "Toggle top-and-bottom PDF panes" : "Toggle side-by-side PDF panes";
+    ToggleSplitCommand(MainWidget* w) : Command(cname, w) {}
+    void perform() override { widget->toggle_split(Vertical ? Qt::Vertical : Qt::Horizontal); }
+    bool requires_document() override { return false; }
+};
+
+template<int Side> class FocusSplitPaneCommand : public Command {
+public:
+    static inline const std::string cname = Side == 0 ? "focus_left_pane" : Side == 1 ? "focus_right_pane"
+        : Side == 2 ? "focus_top_pane" : Side == 3 ? "focus_bottom_pane" : "focus_other_pane";
+    static inline const std::string hname = "Focus PDF pane";
+    FocusSplitPaneCommand(MainWidget* w) : Command(cname, w) {}
+    void perform() override { widget->focus_split_pane(Side >= 2 ? Side - 2 : Side); }
+    bool requires_document() override { return false; }
+};
+
+template<int Direction> class AdjustSplitDividerCommand : public Command {
+public:
+    static inline const std::string cname = Direction == -1 ? "move_split_divider_left"
+        : Direction == 1 ? "move_split_divider_right" : Direction == -2 ? "move_split_divider_up"
+        : Direction == 2 ? "move_split_divider_down" : "center_split_divider";
+    static inline const std::string hname = "Adjust PDF split divider";
+    AdjustSplitDividerCommand(MainWidget* w) : Command(cname, w) {}
+    void perform() override {
+        const int steps = (Direction > 0) - (Direction < 0);
+        widget->adjust_split_divider(steps * std::clamp(get_num_repeats(), 1, 20),
+            std::abs(Direction) == 2 ? Qt::Vertical : Qt::Horizontal);
+    }
+    bool requires_document() override { return false; }
+};
+
+class SwapSplitPanesCommand : public Command {
+public:
+    static inline const std::string cname = "swap_split_panes";
+    static inline const std::string hname = "Swap PDF panes";
+    SwapSplitPanesCommand(MainWidget* w) : Command(cname, w) {}
+    void perform() override { widget->swap_split_panes(); }
+    bool requires_document() override { return false; }
+};
+
+class ToggleLinkedNavigationCommand : public Command {
+public:
+    static inline const std::string cname = "toggle_linked_navigation";
+    static inline const std::string hname = "Toggle linked PDF pane navigation";
+    ToggleLinkedNavigationCommand(MainWidget* w) : Command(cname, w) {}
+    void perform() override { widget->toggle_linked_navigation(); }
+    bool requires_document() override { return false; }
 };
 
 class NewWindowCommand : public Command {
@@ -5860,8 +5913,9 @@ public:
             return;
         }
 
-        widget->resize(w, h);
-        widget->move(x0, y0);
+        auto window = widget->split_owner();
+        window->resize(w, h);
+        window->move(x0, y0);
     }
 
 };
@@ -7412,6 +7466,22 @@ CommandManager::CommandManager(ConfigManager* config_manager) {
     register_command<GotoTopOfPageCommand>();
     register_command<GotoBottomOfPageCommand>();
     register_command<NewWindowCommand>();
+#ifndef SIOYEK_ANDROID
+    register_command<ToggleSplitCommand<false>>();
+    register_command<ToggleSplitCommand<true>>();
+    register_command<FocusSplitPaneCommand<-1>>();
+    register_command<FocusSplitPaneCommand<0>>();
+    register_command<FocusSplitPaneCommand<1>>();
+    register_command<FocusSplitPaneCommand<2>>();
+    register_command<FocusSplitPaneCommand<3>>();
+    register_command<AdjustSplitDividerCommand<-2>>();
+    register_command<AdjustSplitDividerCommand<-1>>();
+    register_command<AdjustSplitDividerCommand<0>>();
+    register_command<AdjustSplitDividerCommand<1>>();
+    register_command<AdjustSplitDividerCommand<2>>();
+    register_command<SwapSplitPanesCommand>();
+    register_command<ToggleLinkedNavigationCommand>();
+#endif
     register_command<ReloadCommand>();
     register_command<ReloadNoFlickerCommand>();
     register_command<ReloadConfigCommand>();
@@ -8371,6 +8441,7 @@ void Command::run() {
     }
     widget->add_command_being_performed(this);
     perform();
+    widget->mirror_split_navigation(this);
     widget->validate_render();
     on_result_computed();
     widget->remove_command_being_performed(this);
