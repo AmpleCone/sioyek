@@ -15,6 +15,7 @@
 #include <map>
 
 #include <qobject.h>
+#include <condition_variable>
 #include <qtimer.h>
 
 #include "book.h"
@@ -29,6 +30,7 @@ struct RenderRequest {
     int slice_index = -1;
     int num_h_slices = 1;
     int num_v_slices = 1;
+    bool prefetch = false;
 };
 
 struct SearchRequest {
@@ -76,11 +78,13 @@ class PdfRenderer : public QObject {
     std::vector<std::thread> worker_threads;
     std::thread search_thread;
     std::vector<bool> thread_busy_status;
-    bool search_is_busy = false;
 
     std::mutex opened_documents_mutex;
     std::mutex pending_requests_mutex;
     std::mutex search_request_mutex;
+    std::condition_variable search_finished;
+    std::mutex* active_search_owner = nullptr;
+    bool active_search_cancelled = false;
     std::mutex cached_response_mutex;
     std::vector<std::mutex> pixmap_drop_mutex;
     std::vector<fz_context*> thread_contexts;
@@ -120,7 +124,7 @@ public:
     bool is_busy();
     bool is_search_busy();
     //should only be called from the main thread
-    void add_request(std::wstring document_path, int page, bool should_render_annotations, float zoom_level, float display_scale, int index, int num_h_slices, int num_v_slices);
+    void add_request(std::wstring document_path, int page, bool should_render_annotations, float zoom_level, float display_scale, int index, int num_h_slices, int num_v_slices, bool prefetch = false);
     void add_request(std::wstring document_path,
         int page,
         std::wstring term,
@@ -132,7 +136,8 @@ public:
         std::optional<std::pair<int,
         int>> range = {});
 
-    GLuint find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height);
+    GLuint find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, bool prefetch = false);
+    void cancel_search(std::mutex* owner);
     void delete_old_pages(bool force_all = false, bool invalidate_all = false);
     void add_password(std::wstring path, std::string password);
     void debug();

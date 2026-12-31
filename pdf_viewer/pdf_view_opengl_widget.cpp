@@ -803,6 +803,7 @@ PdfViewOpenGLWidget::PdfViewOpenGLWidget(DocumentView* document_view, PdfRendere
 }
 
 void PdfViewOpenGLWidget::cancel_search() {
+    pdf_renderer->cancel_search(&search_results_mutex);
     search_results.clear();
     current_search_result_index = -1;
     is_searching = false;
@@ -1497,7 +1498,8 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
                             document_view->get_zoom_level(),
                             devicePixelRatioF(),
                             nullptr,
-                            nullptr);
+                            nullptr,
+                            i > 0);
                     }
                 }
             }
@@ -1970,8 +1972,8 @@ bool PdfViewOpenGLWidget::get_is_searching(float* prog) {
 
 void PdfViewOpenGLWidget::search_text(const std::wstring& text, SearchCaseSensitivity case_sensitive, bool regex, std::optional<std::pair<int, int>> range) {
 
-    if (!document_view) return;
-
+    if (!document_view || !document_view->get_document()) return;
+    cancel_search();
     search_results_mutex.lock();
     search_results.clear();
     current_search_result_index = -1;
@@ -2041,12 +2043,16 @@ void PdfViewOpenGLWidget::set_synctex_highlights(std::vector<DocumentRect> highl
 }
 
 void PdfViewOpenGLWidget::on_document_view_reset() {
+    cancel_search();
     this->synctex_highlights.clear();
 }
 
 PdfViewOpenGLWidget::~PdfViewOpenGLWidget() {
-    if (is_opengl_initialized) {
-        //glDeleteVertexArrays(1, &vertex_array_object);
+    pdf_renderer->cancel_search(&search_results_mutex);
+    if (is_opengl_initialized && context() && isValid()) {
+        makeCurrent();
+        if (QOpenGLContext::currentContext() == context()) glDeleteVertexArrays(1, &vertex_array_object);
+        doneCurrent();
     }
 }
 
