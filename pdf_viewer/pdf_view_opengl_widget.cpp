@@ -1,4 +1,5 @@
 #include <cmath>
+#include <limits>
 
 #include <qcolor.h>
 #include <QMouseEvent>
@@ -1024,6 +1025,10 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
     const bool use_lookahead = is_sliced && !in_overview && !document_view->is_presentation_mode();
     const auto& slice_request_area = use_lookahead ? reading_slice_lookahead : page_prefetch_margin;
 
+    // Keep the separator continuous across drawn slices and loading placeholders.
+    float rendered_page_x0 = std::numeric_limits<float>::infinity();
+    float rendered_page_x1 = -std::numeric_limits<float>::infinity();
+
     for (int i = 0; i < nh * nv; i++) {
         int v_index = i / nh;
         int h_index = i % nh;
@@ -1197,6 +1202,8 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
         glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_object);
         glBufferData(GL_ARRAY_BUFFER, sizeof(page_vertices), page_vertices, GL_DYNAMIC_DRAW);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        rendered_page_x0 = std::min(rendered_page_x0, window_rect.x0);
+        rendered_page_x1 = std::max(rendered_page_x1, window_rect.x1);
         
         if (document_view->is_two_page_mode() && (stencils_allowed)) {
             disable_stencil();
@@ -1279,6 +1286,8 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             if (PAGE_SEPARATOR_WIDTH > 0) {
 
                 NormalizedWindowRect separator_window_rect = DocumentRect(separator_rect, page_number).to_window_normalized(document_view);
+                separator_window_rect.x0 = rendered_page_x0;
+                separator_window_rect.x1 = rendered_page_x1;
                 rect_to_quad(separator_window_rect, page_vertices);
 
                 glUniform3fv(shared_gl_objects.separator_background_color_uniform_location, 1, PAGE_SEPARATOR_COLOR);
