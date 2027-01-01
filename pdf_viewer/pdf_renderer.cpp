@@ -1,8 +1,11 @@
 #include "pdf_renderer.h"
 #include "utils.h"
 #include <qdatetime.h>
+#include <QOpenGLContext>
 #include <cmath>
 #include <limits>
+
+Q_LOGGING_CATEGORY(splitRenderLog, "sioyek.split.render", QtWarningMsg)
 
 extern bool LINEAR_TEXTURE_FILTERING;
 extern int NUM_V_SLICES;
@@ -85,6 +88,8 @@ void PdfRenderer::add_request(std::wstring document_path, int page, bool should_
         for (int i = pending_render_requests.size() - 1; i >= 0; i--) {
             if (!prefetch && pending_render_requests[i].prefetch && pending_render_requests[i].path == req.path &&
                 pending_render_requests[i].page == req.page && pending_render_requests[i].zoom_level != zoom_level) {
+                qCDebug(splitRenderLog) << "supersede prefetch" << QString::fromStdWString(req.path) << req.page
+                    << pending_render_requests[i].zoom_level << pending_render_requests[i].slice_index;
                 pending_render_requests.erase(pending_render_requests.begin() + i);
             }
         }
@@ -100,6 +105,8 @@ void PdfRenderer::add_request(std::wstring document_path, int page, bool should_
             }
         }
         if (should_add) {
+            qCDebug(splitRenderLog) << "enqueue" << QString::fromStdWString(req.path)
+                << req.page << req.zoom_level << req.display_scale << req.slice_index << "prefetch" << prefetch;
             if (prefetch) {
                 const auto first_visible = std::find_if(pending_render_requests.begin(), pending_render_requests.end(),
                     [](const RenderRequest& request) { return !request.prefetch; });
@@ -109,6 +116,9 @@ void PdfRenderer::add_request(std::wstring document_path, int page, bool should_
             }
         }
         if (pending_render_requests.size() > (size_t) MAX_PENDING_REQUESTS) {
+            const auto& dropped = pending_render_requests.front();
+            qCDebug(splitRenderLog) << "queue limit" << QString::fromStdWString(dropped.path)
+                << dropped.page << dropped.zoom_level << dropped.display_scale << dropped.slice_index << "prefetch" << dropped.prefetch;
             pending_render_requests.erase(pending_render_requests.begin());
         }
         pending_requests_mutex.unlock();
@@ -165,7 +175,8 @@ void PdfRenderer::cancel_search(std::mutex* owner) {
 
 //should only be called from the main thread
 
-GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, bool prefetch, bool allow_enqueue) {
+GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, bool prefetch, bool allow_enqueue, bool* exact) {
+    if (exact) *exact = false;
     //fz_document* doc = get_document_with_path(path);
     if (!path.empty() && std::isfinite(zoom_level) && zoom_level > 0 && display_scale > 0) {
         RenderRequest req;
@@ -241,6 +252,7 @@ GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_
             }
         }
         cached_response_mutex.unlock();
+        if (exact) *exact = result != 0;
         if (result == 0) {
             if (!already_rendering && allow_enqueue) {
                 add_request(path, page, should_render_annotations, zoom_level, display_scale,
@@ -365,6 +377,7 @@ void PdfRenderer::delete_old_pages(bool force_all, bool invalidate_all) {
         pixmap_drop_mutex[resp.thread].unlock();
 
         if (resp.texture != 0) {
+            qCDebug(splitRenderLog) << "evict texture" << resp.texture << QOpenGLContext::currentContext();
             glDeleteTextures(1, &resp.texture);
         }
 
@@ -701,6 +714,8 @@ void PdfRenderer::run(int thread_index) {
                 }
             }
             if (published) {
+                qCDebug(splitRenderLog) << "render complete" << QString::fromStdWString(req.path)
+                    << req.page << req.zoom_level << req.display_scale << req.slice_index;
                 emit render_advance();
             } else if (rendered_pixmap) {
                 fz_drop_pixmap(mupdf_context, rendered_pixmap);

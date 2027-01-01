@@ -17,8 +17,11 @@
 #include <qobject.h>
 #include <condition_variable>
 #include <qtimer.h>
+#include <QLoggingCategory>
 
 #include "book.h"
+
+Q_DECLARE_LOGGING_CATEGORY(splitRenderLog)
 
 
 struct RenderRequest {
@@ -135,7 +138,7 @@ public:
         std::optional<std::pair<int,
         int>> range = {});
 
-    GLuint find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, bool prefetch = false, bool allow_enqueue = true);
+    GLuint find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, bool prefetch = false, bool allow_enqueue = true, bool* exact = nullptr);
     void cancel_search(std::mutex* owner);
     void delete_old_pages(bool force_all = false, bool invalidate_all = false);
     void add_password(std::wstring path, std::string password);

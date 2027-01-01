@@ -5365,7 +5365,7 @@ public:
     SmartJumpUnderCursorCommand(MainWidget* w) : Command(cname, w) {};
 
     void perform() {
-        QPoint mouse_pos = widget->mapFromGlobal(widget->cursor_pos());
+        QPoint mouse_pos = widget->reader_point(widget->mapFromGlobal(widget->cursor_pos()));
         widget->smart_jump_under_pos({ mouse_pos.x(), mouse_pos.y() });
     }
 };

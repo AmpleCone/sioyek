@@ -5,6 +5,8 @@ param(
     [int]$Samples = 0,
     [switch]$NativeInput,
     [switch]$NativeSearchOnly,
+    [switch]$NativeSmartJump,
+    [switch]$SmartJumpOverview,
     [switch]$PixelOnly,
     [switch]$Sliced
 )
@@ -30,6 +32,7 @@ $exe = Join-Path $sandbox 'sioyek.exe'
     "msaa_samples $Samples"
     "sliced_rendering $([int]$Sliced.IsPresent)"
     if ($NativeSearchOnly) { 'super_fast_search 0' }
+    if ($NativeSmartJump -and !$SmartJumpOverview) { 'right_click_command smart_jump_under_cursor' }
 ) | Set-Content -LiteralPath (Join-Path $sandbox 'prefs_user.config') -Encoding ascii
 
 function Start-Viewer([string[]]$Arguments) {
@@ -73,7 +76,13 @@ function Command([string]$Name) {
 }
 
 function State {
-    $stdout = Invoke-Viewer @('--nofocus', '--execute-command', 'get_state_json', '--wait-for-response')
+    $arguments = @('--nofocus', '--execute-command', 'get_state_json', '--wait-for-response')
+    try { $stdout = Invoke-Viewer $arguments }
+    catch {
+        if ($_.Exception.Message -notlike 'Client timeout:*') { throw }
+        Write-Host 'Retrying the read-only viewer state after an IPC timeout'
+        $stdout = Invoke-Viewer $arguments
+    }
     $line = ($stdout -split '\r?\n' | Where-Object { $_.TrimStart().StartsWith('[') } | Select-Object -Last 1)
     if (!$line) { throw "No viewer state: $stdout" }
     $state = @(ConvertFrom-Json -InputObject $line)[0]
@@ -90,7 +99,7 @@ function Confirm-Viewport($Pane, [string]$Message) {
         $Pane.view_width -gt 0 -and $Pane.view_height -gt 0) $Message
 }
 
-function Write-PixelFixture([string]$Path) {
+function Write-PixelFixture([string]$Path, [switch]$Reference) {
     $stream = "1 0 0 rg 100 225 200 50 re f`n"
     $objects = @(
         '<< /Type /Catalog /Pages 2 0 R >>'
@@ -100,6 +109,15 @@ function Write-PixelFixture([string]$Path) {
         '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 401 503] /Resources << >> /Contents 4 0 R >>'
         '<< /Type /Annot /Subtype /Link /Rect [100 225 300 275] /Border [0 0 0] /Dest [5 0 R /Fit] >>'
     )
+    if ($Reference) {
+        $objects[2] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 401 503] /Resources << /Font << /F1 7 0 R >> >> /Contents 4 0 R >>'
+        $objects[4] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 401 503] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>'
+        $source = "BT /F1 20 Tf 170 245 Td (See Figure 1.) Tj ET`n"
+        $target = "BT /F1 20 Tf 60 400 Td (Figure 1. Smart Jump target) Tj ET`n"
+        $objects[3] = "<< /Length $($source.Length) >>`nstream`n${source}endstream"
+        $objects[5] = "<< /Length $($target.Length) >>`nstream`n${target}endstream"
+        $objects += '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'
+    }
     $pdf = [Text.StringBuilder]::new("%PDF-1.4`n")
     $offsets = foreach ($i in 0..($objects.Count - 1)) {
         $pdf.Length
@@ -148,7 +166,7 @@ function Confirm-RenderedPixels($Pane, [string]$Path) {
     } finally { $frame.Dispose() }
 }
 
-if ($NativeInput -or $NativeSearchOnly) {
+if ($NativeInput -or $NativeSearchOnly -or $NativeSmartJump) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -341,8 +359,83 @@ function Move-TestPointer([int]$x,[int]$y) {
     $point.y = $y
     [uint32]$owner = 0
     [void][SplitInput]::GetWindowThreadProcessId([SplitInput]::WindowFromPoint($point), [ref]$owner)
-    if ($owner -ne $viewer.Id) { throw 'Test coordinate is outside the viewer' }
+    if ($owner -ne $viewer.Id) { throw "Test coordinate ($x, $y) belongs to PID $owner instead of $($viewer.Id)" }
     [void][SplitInput]::SetCursorPos($x, $y)
+}
+
+function Test-NativeSmartJump {
+    $pdf = Join-Path $sandbox 'smart-jump.pdf'
+    Write-PixelFixture $pdf -Reference
+    Invoke-Viewer @('--nofocus', '--reuse-window', $pdf) | Out-Null
+    $windowRect = if ($SmartJumpOverview) { '80 60 900 600' } else { '80 60 1057 733' }
+    Command "set_window_rect($windowRect);toggle_split"
+    Focus-TestViewer
+    $previousDpi = [SplitInput]::SetThreadDpiAwarenessContext([IntPtr](-4))
+    $original = [SplitInput+Point]::new()
+    [void][SplitInput]::GetCursorPos([ref]$original)
+    try {
+        foreach ($different in @($false, $true)) {
+            if ($different) {
+                Command 'focus_right_pane'
+                Invoke-Viewer @('--nofocus', '--reuse-window', $first) | Out-Null
+            }
+            foreach ($secondary in @($false, $true)) {
+                if ($different -and $secondary) { Command 'swap_split_panes' }
+                foreach ($layout in @('horizontal', 'vertical')) {
+                    if ((State).split_layout -ne $layout) {
+                        Command $(if ($layout -eq 'horizontal') { 'toggle_split' } else { 'toggle_horizontal_split' })
+                    }
+                    Command 'center_split_divider'
+                    $own = if ($secondary) { 'focus_right_pane' } else { 'focus_left_pane' }
+                    $peer = if ($secondary) { 'focus_left_pane' } else { 'focus_right_pane' }
+                    foreach ($linked in @($false, $true)) {
+                        if ((State).linked_navigation) { Command 'toggle_linked_navigation' }
+                        Command "$peer;fit_to_page_height"
+                        if ($linked) { Command 'zoom_out' }
+                        Command "$own;fit_to_page_height"
+                        if ($linked) { Command 'toggle_linked_navigation' }
+                        for ($click = 0; $click -lt 2; ++$click) {
+                            Command "$own;close_overview;goto_page_with_page_number(1);$peer;close_overview"
+                            $before = State
+                            $reader = if ($secondary) { $before.secondary_pane } else { $before }
+                            $other = if ($secondary) { $before } else { $before.secondary_pane }
+                            $label = "layout=$layout secondary=$secondary different=$different linked=$linked click=$click"
+                            if ($reader.document_path -notlike '*smart-jump.pdf' -or $reader.center_page -ne 0 -or
+                                ($reader.document_path -eq $other.document_path) -eq $different) { throw "$label fixture setup failed" }
+                            $origin = [SplitInput+Point]::new()
+                            [void][SplitInput]::ClientToScreen($viewer.MainWindowHandle, [ref]$origin)
+                            $dpr = $reader.device_pixel_ratio
+                            $x = $reader.canvas_width / 2 + (235 - 401 / 2 + $reader.x_offset) * $reader.zoom
+                            $y = $reader.canvas_height / 2 + (251 - $reader.y_offset) * $reader.zoom
+                            if ($secondary) {
+                                if ($layout -eq 'horizontal') { $x += $before.split_sizes[0] + 3 }
+                                else { $y += $before.split_sizes[0] + 3 }
+                            }
+                            if ([SplitInput]::GetForegroundWindow() -ne $viewer.MainWindowHandle) { Focus-TestViewer }
+                            Move-TestPointer ($origin.x + [math]::Round($x * $dpr)) ($origin.y + [math]::Round($y * $dpr))
+                            [SplitInput]::mouse_event(0x08, 0, 0, 0, [UIntPtr]::Zero)
+                            [SplitInput]::mouse_event(0x10, 0, 0, 0, [UIntPtr]::Zero)
+                            Start-Sleep -Milliseconds 180
+                            $after = State
+                            $jumped = if ($secondary) { $after.secondary_pane } else { $after }
+                            $untouched = if ($secondary) { $after } else { $after.secondary_pane }
+                            Write-Output "$label DPR=$dpr zoom=$($reader.zoom)/$($other.zoom) page=$($jumped.center_page) overview=$($jumped.overview.target_page) y=$($jumped.y_offset)"
+                            $reachedTarget = if ($SmartJumpOverview) {
+                                $jumped.overview -and $jumped.overview.target_page -eq 1 -and $jumped.center_page -eq 0
+                            } else { $jumped.center_page -eq 1 }
+                            Confirm ($jumped.active_pane -and $reachedTarget -and
+                                $untouched.document_path -eq $other.document_path -and $untouched.x_offset -eq $other.x_offset -and
+                                $untouched.y_offset -eq $other.y_offset -and $untouched.zoom -eq $other.zoom -and
+                                !$untouched.overview) "$label right-click targets only the receiving pane"
+                        }
+                    }
+                }
+            }
+        }
+    } finally {
+        [void][SplitInput]::SetCursorPos($original.x, $original.y)
+        [void][SplitInput]::SetThreadDpiAwarenessContext($previousDpi)
+    }
 }
 
 function Test-PixelFixture {
@@ -400,6 +493,12 @@ try {
     $state = State
     Confirm (!$viewer.HasExited -and $state.document_path) 'Windows Qt viewer opened'
     Confirm ($state.document_path -like '*paper.pdf' -and !$state.secondary_pane) 'single pane opens PDF'
+    if ($NativeSmartJump) {
+        Test-NativeSmartJump
+        Command 'close_window'
+        Confirm ($viewer.WaitForExit(12000) -and $viewer.ExitCode -eq 0) 'Smart Jump test viewer exits normally'
+        return
+    }
     if ($NativeSearchOnly) {
         Test-NativeSearch
         Command 'close_window'

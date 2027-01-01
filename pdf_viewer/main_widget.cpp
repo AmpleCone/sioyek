@@ -1033,7 +1033,13 @@ MainWidget::MainWidget(fz_context* mupdf_context,
 
     // when pdf renderer's background threads finish rendering a page or find a new search result
     // we need to update the ui
-    QObject::connect(pdf_renderer, &PdfRenderer::render_advance, this, &MainWidget::invalidate_render);
+    QObject::connect(pdf_renderer, &PdfRenderer::render_advance, this, [this] {
+        const auto helper = helper_opengl_widget_;
+        if (opengl_widget->waiting_for_page_render || (helper && helper->isVisible() && helper->waiting_for_page_render)) {
+            qCDebug(splitRenderLog) << "render completion invalidates" << opengl_widget;
+            invalidate_render();
+        }
+    });
     QObject::connect(pdf_renderer, &PdfRenderer::search_advance, this, &MainWidget::invalidate_ui);
 
     // we check periodically to see if the ui needs updating
@@ -1885,7 +1891,7 @@ void MainWidget::validate_render() {
         opengl_widget->update();
     }
 
-    if (is_helper_visible() && (should_update_portal || helper_opengl_widget()->hasFocus() || helper_opengl_widget()->is_helper_waiting_for_render)) {
+    if (is_helper_visible() && (should_update_portal || helper_opengl_widget()->hasFocus() || helper_opengl_widget()->waiting_for_page_render)) {
         helper_opengl_widget()->update();
     }
 
@@ -2464,6 +2470,8 @@ void MainWidget::show_command_hints(std::unordered_map<std::string, std::vector<
 
 
 void MainWidget::handle_right_click(WindowPos click_pos, bool down, bool is_shift_pressed, bool is_control_pressed, bool is_command_pressed, bool is_alt_pressed) {
+    qCDebug(splitRenderLog) << "right click" << opengl_widget << "down" << down
+        << "active" << (split_owner()->active_pane() == this) << click_pos.x << click_pos.y;
 
     if (is_scratchpad_mode()){
         return;
@@ -3059,7 +3067,7 @@ TextUnderPointerInfo MainWidget::find_location_of_text_under_pointer(DocumentPos
                 res.source_text = generic_pair.value().first + L" " + generic_pair.value().second;
             }
 
-            res.targets.push_back(candidates[index_into_candidates]);
+            res.targets.push_back(candidates.front());
             //res.page = candidates[index_into_candidates].page;
             //res.offset = candidates[index_into_candidates].y;
             res.reference_type = ReferenceType::Generic;

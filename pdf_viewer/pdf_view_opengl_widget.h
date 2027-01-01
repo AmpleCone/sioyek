@@ -201,7 +201,7 @@ protected:
     void render_transparent_background();
 
 public:
-    bool is_helper_waiting_for_render = false;
+    bool waiting_for_page_render = false;
     bool pinch_preview = false;
     std::optional<QImage> cached_framebuffer;
     int last_cache_num_drawings = -1;

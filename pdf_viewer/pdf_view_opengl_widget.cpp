@@ -742,6 +742,19 @@ void PdfViewOpenGLWidget::render_scratchpad(QPainter* painter) {
 //}
 
 void PdfViewOpenGLWidget::paintGL() {
+    waiting_for_page_render = false;
+    if (splitRenderLog().isDebugEnabled()) {
+        GLint viewport[4] = {};
+        GLint framebuffer = 0;
+        glGetIntegerv(GL_VIEWPORT, viewport);
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
+        qCDebug(splitRenderLog) << "paint" << this << QOpenGLContext::currentContext()
+            << "fbo" << framebuffer << "expected" << defaultFramebufferObject()
+            << "viewport" << QRect(viewport[0], viewport[1], viewport[2], viewport[3])
+            << "dpr" << devicePixelRatioF() << "document" << (doc() ? QString::fromStdWString(doc()->get_path()) : QString())
+            << "offset" << (document_view ? document_view->get_offset_y() : 0)
+            << "zoom" << (document_view ? document_view->get_zoom_level() : 0);
+    }
 
     QPainter painter(this);
 
@@ -1061,6 +1074,7 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             continue;
         }
 
+        bool exact = false;
         GLuint texture = pdf_renderer->find_rendered_page(doc(in_overview)->get_path(),
             page_number,
             doc(in_overview)->should_render_pdf_annotations(),
@@ -1072,11 +1086,12 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             &rendered_width,
             &rendered_height,
             false,
-            !pinch_preview);
+            !pinch_preview,
+            &exact);
 
-        if (is_helper && !texture){
-            is_helper_waiting_for_render = true;
-        }
+        waiting_for_page_render |= !exact && !pinch_preview;
+        qCDebug(splitRenderLog) << "page" << this << page_number << index << "overview" << in_overview
+            << "zoom" << zoom_level << "texture" << texture << (exact ? "exact" : texture ? "fallback" : "miss");
 
 
         // when rotating, we swap nv and nh 
@@ -1191,6 +1206,7 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             std::array<float, 3> bgcolor = cc3(white);
             glUseProgram(shared_gl_objects.highlight_program);
             glUniform3fv(shared_gl_objects.highlight_color_uniform_location, 1, &bgcolor[0]);
+            glUniform1f(shared_gl_objects.highlight_opacity_uniform_location, 1.0f);
         }
 
         glEnableVertexAttribArray(0);
@@ -1437,7 +1453,6 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
         }
     }
     else {
-        is_helper_waiting_for_render = false;
         std::array<float, 3> link_highlight_color = cc3(DEFAULT_LINK_HIGHLIGHT_COLOR);
 
         for (int page : visible_pages) {
