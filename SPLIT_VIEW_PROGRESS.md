@@ -6,16 +6,16 @@
 |---|---|
 | 开发仓库与分支 | `F:\Dev\Project\sioyek_custom`，`feature/split-view` |
 | 分支基准 | `custom/optimized` 的 `dcfb82c`，保留原有内存优化 |
-| 最近已构建和验证的源码 | `576c54b`，Windows 双栏主流程已通过 DPR 1 和 DPR 1.5 回归 |
+| 最近已构建和验证的源码 | `1f2d41b`，Windows 原生键盘搜索矩阵通过。普通 DPI 和 HiDPI 全套基线记录来自 `576c54b` |
 | 参考仓库 | `F:\Dev\Project\sioyek-reference`，`development`，`a4667a1`。开发仓库的 `reference` remote 指向 [mxksm/sioyek-app](https://github.com/mxksm/sioyek-app) |
 | 共同祖先 | `78b94e2115f60eb124df266d13eb2838da42c5b5` |
 | Windows 构建 | Visual Studio 2026 Build Tools 18.13.2、MSVC x64、Qt 6.8.2、qmake + `jom` 或 `nmake`。构建脚本复用 `sioyek-upstream` 的 MuPDF 和现有 zlib 静态库。参见 [构建环境说明](../sioyek-build/README.md) 与 [定制版构建说明](CUSTOM_BUILD.md) |
 | 构建与部署 | 从 `cmd.exe` 运行 [build.cmd](../sioyek-build/out/split-view/build.cmd)。成功后将 `out\split-view\app\release\sioyek.exe` 复制到现有 `out\split-view\run`，更新其中的 `keys.config`、`prefs.config`（如本轮有变更），保留便携运行库及用户文件 |
-| 已验证的运行程序 | `F:\Dev\Project\sioyek-build\out\split-view\run\sioyek.exe`。SHA-256 为 `C5EDB4D100688A404FB0F32CB67615CC7EA8FA573AED684D4D37930F19385A7B` |
+| 已验证的运行程序 | `F:\Dev\Project\sioyek-build\out\split-view\run\sioyek.exe`。SHA-256 为 `DEF6E85F2705EAFD5D44CF4B035844658CA3FBFEA592235C496F4D8D58FFEFA8` |
 
 参考提交主线为 `7ad6392`（双栏）、`7c0efbb`（上下布局）、`cb4b4c1`（调整栏宽时保留相对倍率）、`badbd20`（联动）、`8718329`（物理像素和缓存倍率）及 `7efe654`（翻页边界）。会话和工作区布局可参考 `6f63bb5`。这些是对照点，当前分支采用选择性移植。
 
-**当前迭代，2027-01-01。** 进度基线已提交（`485fc87`），随后在现有构建上通过 HiDPI 切片像素回归。本轮没有修改功能源码或发现新的可复现故障。`plugin/` 是原有未跟踪目录。
+**当前迭代，2027-01-01。** SV-007 已在 `feature/split-view` 修复（`1f2d41b`）。Windows 增量构建成功，原生键盘搜索八组通过，便携目录已部署该构建。`plugin/` 是原有未跟踪目录。
 
 ## Implementation Overview
 
@@ -34,6 +34,7 @@
 
 - [x] 单栏 PDF 阅读，左右及上下分栏，鼠标或快捷键切换活动栏。
 - [x] 相同或不同 PDF 独立导航，标签切换、栏位 ID 路由、组合命令、搜索和历史前后跳转。
+- [x] 原生键盘交互搜索、命中跳转和 Esc 保留发起栏的焦点及活动状态，覆盖左右栏、文档组合和联动开关。
 - [x] 独立缩放、适应栏高、光标锚点缩放、拖动与居中分隔条。
 - [x] DPR 1 和 DPR 1.5 的 framebuffer 尺寸、内容位置和像素尺寸。
 - [x] 启用切片渲染后，DPR 1.5 下右栏的矩形位置、尺寸及内部链接。
@@ -61,8 +62,15 @@
 | **SV-004** 已修复 · P1 | 从页首翻下一页，或打开目标为第 2 页页首的 PDF 链接。预期栏位显示到达目标页。此前精确页边界可能仍归上一页 | [document_view.cpp](pdf_viewer/document_view.cpp) 按目标页真实起点移动，[document.cpp](pdf_viewer/document.cpp) 用 `upper_bound` 让页首归本页 | 独立翻页、历史前后跳转、内部 PDF 链接及 Tab Portal 通过。 `576c54b` |
 | **SV-005** 已修复 · P1 | 在副栏发起搜索并立即折叠或关闭。预期不再访问被销毁的搜索结果状态。修复前确认了悬空引用路径，无独立崩溃日志 | 搜索任务持有 widget 字段指针。[pdf_renderer.cpp](pdf_viewer/pdf_renderer.cpp) 在销毁前撤销排队请求并等待活动请求解除引用，[main_widget.cpp](pdf_viewer/main_widget.cpp) 给 Qt 应用信号连接指定 widget 生命周期 | 搜索时折叠、六轮收展及正常退出通过。长期内存泄漏仍待测。 `ac8f432`、`7b84484` |
 | **SV-006** 已修复 · P1 | 同页以不同倍率显示，或在分数 DPR 下绘制奇数尺寸纹理。预期两栏请求共存，纹理按物理像素绘制。原排队逻辑会互相取消不同倍率，绘制还会截断逻辑小数 | [pdf_renderer.cpp](pdf_viewer/pdf_renderer.cpp) 保留不同倍率的可见请求并按比例选临时纹理。[document_view.cpp](pdf_viewer/document_view.cpp) 使用物理像素对齐 | 不同倍率导航和物理像素夹具通过。DPR 1.5 下启用切片后，右栏矩形尺寸与位置也通过。 `ac8f432`、`576c54b` |
+| **SV-007** 已修复 · P1 | 在活动栏打开搜索框，输入 `the` 并按 Enter。旧版在提交时切换逻辑活动栏，预期保留发起栏 | 隐藏有焦点的文本框触发 Qt 自动焦点遍历。提交及取消时先还焦点再隐藏 | 旧版左右栏均复现。修复版八组原生键盘回归通过。`1f2d41b` |
 
 新问题取下一个未使用编号。没有实际复现时标为「待调查」，保留复现条件、证据来源、预期/实际、代码位置及待查项。修复提交和通过日志就绪后再标为「已修复」，不删除旧条目。
+
+### SV-007 搜索过程切换活动栏
+
+- **旧版复现。** 同一 `paper.pdf` 下，左右栏均可复现。用 `/` 打开搜索框，输入 `the`，按 Enter。打开和输入时 Qt 无障碍焦点为发起栏的 `MyLineEdit`，逻辑活动栏保持。Enter 后焦点回到发起栏 `MainWidget`，逻辑活动栏却翻转。右栏旧版实测有 9 个右栏命中，按 `n` 只移动右栏，此时逻辑活动栏仍为左栏。取消已打开的搜索框也可触发切换。原生输入探针以非零 HWND 为启动条件，并为测试窗口请求英语键盘布局，避免 IME 的 Enter 先提交组合文本。[旧版分阶段日志](../sioyek-build/out/split-view/sv007-before.log) · [旧版回归失败](../sioyek-build/out/split-view/sv007-regression-before.log)
+- **根因与修复。** Enter 由 `MyLineEdit` 传给 `MainWidget::key_event()`。原先先隐藏有焦点的文本框，Qt 可按焦点链选中另一栏。`focusInEvent()` 处理遍历焦点并经 `activate_reader_pane()` 改写 `focused_pane_`，原栏随后 `setFocus()` 恢复 Qt 焦点时不会把逻辑活动栏改回。逐阶段实测与只改变操作顺序的对照验证定位到了隐藏动作，日志未直接采集瞬间的 `QFocusEvent::reason()`。Enter 提交和 Esc 使用的文本框取消路径均改为先恢复阅读器焦点，再隐藏文本框。[提交路径](pdf_viewer/main_widget.cpp#L2319) · [焦点激活](pdf_viewer/main_widget.cpp#L5120) · [逻辑活动栏](pdf_viewer/main_widget_split.cpp#L91) · [取消路径](pdf_viewer/main_widget.cpp#L10650)
+- **命令及搜索所有权。** `reader_for_key_event()` 按 Qt 焦点选阅读栏，`advance_command()` 在该栏保存待命令，`handle_pending_text_command()` 提交到原实例。异步搜索写回发起栏的 GL widget，`search_advance` 只通知更新 UI。跳转 `n` / `N` 操作接收按键栏的 `DocumentView`，搜索和跳转均不在联动白名单。焦点还原顺序也影响普通文本命令、正则和章节搜索及密码输入。启用联动时两栏均显示 `LINKED`，回归直接读取两栏 `active_pane`。[命令路由](pdf_viewer/main_widget_split.cpp#L77) · [待命令](pdf_viewer/main_widget.cpp#L5792) · [搜索](pdf_viewer/main_widget.cpp#L5896) · [联动白名单](pdf_viewer/main_widget_split.cpp#L369)
 
 ## Regression Tests
 
@@ -72,18 +80,23 @@
 pwsh -File .\scripts\test-split-view-windows.ps1 -Scale 0.5 -Samples 0
 pwsh -File .\scripts\test-split-view-windows.ps1 -Scale 0.75 -Samples 4 -NativeInput
 pwsh -File .\scripts\test-split-view-windows.ps1 -Scale 0.75 -Samples 4 -Sliced -PixelOnly
+pwsh -File .\scripts\test-split-view-windows.ps1 -Scale 0.5 -NativeSearchOnly
 ```
 
 上面的命令适用于记录中的原生 DPR 2 桌面。 `-Scale` 是 Qt 倍率，验证结果以应用报告的实际 DPR 为准。带 `-NativeInput` 的测试需要可交互桌面，会对验证过的目标窗口发送 Windows 键鼠事件。 `-PixelOnly` 可快速复测右栏像素及内部链接， `-Sliced` 可开启切片路径。
+
+`-NativeSearchOnly` 需要可交互 Windows 桌面及系统 Windows PowerShell 的 UI Automation。它只对隔离窗口发送键盘输入并使用测试专用偏好关闭快速索引搜索，覆盖渲染器线程搜词。各阶段日志记录 Qt 无障碍焦点、输入值、两栏的逻辑 `active_pane`、结果归属及滚动位置。
 
 | 类型 | 已记录结果 |
 |---|---|
 | 自动化，普通 DPI | [verification.log](../sioyek-build/out/split-view/verification.log)，实际 DPR 1，38 项通过。含单栏、双栏、焦点和命令分发、缩放、历史、搜索、尺寸、链接、反复开合与退出。矩形 266 × 66，预期 267 × 67 |
 | 自动化，HiDPI 与真实输入 | [verification-hidpi.log](../sioyek-build/out/split-view/verification-hidpi.log)，实际 DPR 1.5，MSAA 请求值 4，54 项通过。含原生快捷键、点击和滚轮、光标锚点缩放、分隔条拖动、最大化恢复、helper window 与 Tab Portal。矩形 417 × 104，与预期一致 |
 | 自动化，HiDPI 切片 | [verification-sliced.log](../sioyek-build/out/split-view/verification-sliced.log)，实际 DPR 1.5，MSAA 请求值 4，15 项通过。右栏矩形实测 425 × 106 物理像素，与预期一致，原有位置断言、内部链接及正常退出均通过 |
+| 自动化，SV-007 | `1f2d41b` 在 Windows 通过八组原生键盘回归。`/` 和 `Ctrl+F` 打开框，逐键输入，Enter 提交，返回命中，`n` / `N` 跳转，Esc 清除结果及取消输入均记录焦点与活动栏。旧版在 Enter 活动栏断言失败。修复版正常退出。[旧版日志](../sioyek-build/out/split-view/sv007-regression-before.log) · [修复版日志](../sioyek-build/out/split-view/sv007-after.log) · [构建日志](../sioyek-build/out/split-view/sv007-build.log) |
 | 人工验证 | 没有单独记录人工通过项。脚本注入的真实 Windows 输入计为自动化结果 |
 | 尚未验证 | 书签全流程、编辑或跨文档 Portal、混合 DPI 多显示器、实际 MSAA 采样数、长时间内存行为，以及跨切片边界的连续性 |
 | 历史失败 | 早期构建的右栏像素断言和精确页首链接断言失败，分别对应 SV-001、SV-004。已在 `576c54b` 复测通过 |
+| 历史搜索覆盖缺口 | 常规脚本通过 IPC 执行 `search(the)`，覆盖搜索结果归属。`-NativeSearchOnly` 补上搜索输入框、真实键盘提交和提交前后活动栏断言 |
 
 [build.log](../sioyek-build/out/split-view/build.log) 仅用于确认构建结果。渲染、输入和正常退出的结论取自对应回归日志。
 
@@ -95,13 +108,16 @@ pwsh -File .\scripts\test-split-view-windows.ps1 -Scale 0.75 -Samples 4 -Sliced 
 | 2026-12-31 | `ac8f432`、`cd04662`、`7b84484`，接入 Qt 双栏并复用本地渲染器。增加按栏取消搜索和 Qt 连接销毁处理 |
 | 2027-01-01 | `576c54b`，统一视口及 DPI 换算、隔离动态 OpenGL 缓冲区、修正命令路由与页边界。最终 Windows 构建通过 DPR 1 的 38 项和 DPR 1.5 的 54 项回归 |
 | 2027-01-01 | `485fc87` 建立本记录，补录 SV-001–SV-006、参考提交和可复跑的回归基线。随后使用同一构建通过 HiDPI 切片像素回归 |
+| 2027-01-01 | 在 `2f87d38` 基线上登记 SV-007，梳理交互搜索、焦点及渲染回调，确认既有搜索测试覆盖缺口。现有 EXE 的定向调查受 IPC 超时阻塞，未改动功能源码 |
+| 2027-01-01 | `1f2d41b` 修复 SV-007。旧 EXE 通过窗口就绪检查和测试窗口英语键盘布局复现，修复后八组通过。首轮测试脚本在布置不同 PDF 时被现有文件路由选中已打开的栏，改为交换两栏再重跑通过。全套 DPI 和渲染回归沿用 `576c54b` 的记录 |
 
 ## Next Steps
 
-1. **P1** 补齐书签、同文档标注和跨文档 Portal 的回归。遇到用户可稳定复现的故障，优先保留其操作序列和日志。
+1. **P1** 补齐书签、同文档标注和跨文档 Portal 的回归。
 2. **P1** 增加跨切片边界的像素夹具，检查缩放和分隔条拖动后的拼接连续性，保留现有像素容差。
-3. **P2** 用大型扫描 PDF 做重复开合和长时运行，记录 RSS、GPU 内存、退出结果及缩放变化。区分共享缓存保留与无法释放的资源。
-4. **P2** 验证物理显示器切换、触控输入和副栏关闭时的异步扩展行为。按用户需求决定是否增加跨重启布局及标签状态。
+3. **P2** 扩展搜索覆盖到增量搜索、IME 输入、打开搜索框期间显式切栏及切栏后异步结果到达。
+4. **P2** 用大型扫描 PDF 做重复开合和长时运行，记录 RSS、GPU 内存、退出结果及缩放变化。区分共享缓存保留与无法释放的资源。
+5. **P2** 验证物理显示器切换、触控输入和副栏关闭时的异步扩展行为。按用户需求决定是否增加跨重启布局及标签状态。
 
 ### 每轮维护流程
 
