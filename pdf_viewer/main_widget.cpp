@@ -2318,8 +2318,9 @@ void MainWidget::key_event(bool released, QKeyEvent* kevent, bool is_auto_repeat
 
         if (kevent->key() == Qt::Key::Key_Return || kevent->key() == Qt::Key::Key_Enter) {
             if (text_command_line_edit_container->isVisible()) {
-                text_command_line_edit_container->hide();
+                // Hiding the focused editor first lets Qt traverse into the other pane.
                 setFocus();
+                text_command_line_edit_container->hide();
                 handle_pending_text_command(text_command_line_edit->text().toStdWString());
                 return;
             }
@@ -10648,11 +10649,11 @@ DocumentView* MainWidget::helper_document_view(){
 
 void MainWidget::hide_command_line_edit(){
     text_command_line_edit->setText("");
+    setFocus();
     text_command_line_edit_container->hide();
     hide_command_hints();
     text_suggestion_index = 0;
     pending_command_instance = {};
-    setFocus();
 }
 
 void MainWidget::deselect_document_indices(){

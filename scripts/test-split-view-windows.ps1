@@ -4,6 +4,7 @@ param(
     [double]$Scale = 1,
     [int]$Samples = 0,
     [switch]$NativeInput,
+    [switch]$NativeSearchOnly,
     [switch]$PixelOnly,
     [switch]$Sliced
 )
@@ -28,6 +29,7 @@ $exe = Join-Path $sandbox 'sioyek.exe'
     'alphabetic_link_tags 0'
     "msaa_samples $Samples"
     "sliced_rendering $([int]$Sliced.IsPresent)"
+    if ($NativeSearchOnly) { 'super_fast_search 0' }
 ) | Set-Content -LiteralPath (Join-Path $sandbox 'prefs_user.config') -Encoding ascii
 
 function Start-Viewer([string[]]$Arguments) {
@@ -146,7 +148,7 @@ function Confirm-RenderedPixels($Pane, [string]$Path) {
     } finally { $frame.Dispose() }
 }
 
-if ($NativeInput) {
+if ($NativeInput -or $NativeSearchOnly) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -169,6 +171,9 @@ public static class SplitInput {
     [DllImport("user32.dll")] private static extern bool EnumWindows(Visitor visitor, IntPtr extra);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint key, uint mapType);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr LoadKeyboardLayout(string name, uint flags);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
     private delegate bool Visitor(IntPtr window, IntPtr extra);
     public static bool FocusViewer(IntPtr window) {
@@ -221,6 +226,113 @@ function Focus-TestViewer {
     }
     Start-Sleep -Milliseconds 200
     Confirm ([SplitInput]::GetForegroundWindow() -eq $target -and $target -ne 0) 'native test viewer has foreground'
+}
+
+function Send-SearchKey([byte]$Key, [bool]$Shift = $false) {
+    if ([SplitInput]::GetForegroundWindow() -ne $viewer.MainWindowHandle) { throw 'Test viewer lost foreground focus' }
+    $scan = [byte][SplitInput]::MapVirtualKey($Key, 0)
+    if ($Shift) { [SplitInput]::keybd_event(0x10, 0, 0, [UIntPtr]::Zero) }
+    try {
+        [SplitInput]::keybd_event($Key, $scan, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 40
+        [SplitInput]::keybd_event($Key, $scan, 2, [UIntPtr]::Zero)
+    } finally {
+        if ($Shift) { [SplitInput]::keybd_event(0x10, 0, 2, [UIntPtr]::Zero) }
+    }
+}
+
+function Get-SearchStage([string]$Stage, [bool]$Right, [string]$EditorValue) {
+    $focus = powershell.exe -NoProfile -Command @'
+Add-Type -AssemblyName UIAutomationClient
+$element = [Windows.Automation.AutomationElement]::FocusedElement
+$current = $element.Current
+[pscustomobject]@{
+    pid = $current.ProcessId
+    widget = $current.ClassName
+    left = $current.BoundingRectangle.Left
+    value = $element.GetCurrentPropertyValue([Windows.Automation.ValuePatternIdentifiers]::ValueProperty)
+} | ConvertTo-Json -Compress
+'@ | ConvertFrom-Json
+    $state = State
+    Write-Host "$Stage focus=$($focus.widget) x=$($focus.left) text=$($focus.value) active=$($state.active_pane)/$($state.secondary_pane.active_pane) results=$($state.num_search_results)/$($state.secondary_pane.num_search_results) y=$($state.y_offset)/$($state.secondary_pane.y_offset) linked=$($state.linked_navigation)"
+    if ($state.active_pane -eq $Right -or $state.secondary_pane.active_pane -ne $Right) {
+        throw "$Stage changed the active pane"
+    }
+    if ($focus.pid -ne $viewer.Id -or ($focus.widget -eq 'MyLineEdit') -ne $PSBoundParameters.ContainsKey('EditorValue') -or
+        ($PSBoundParameters.ContainsKey('EditorValue') -and $focus.value -cne $EditorValue)) {
+        throw "$Stage has unexpected Qt keyboard focus or editor text"
+    }
+    return $state
+}
+
+function Test-NativeSearch {
+    Focus-TestViewer
+    # Keep the test's native letters out of the system IME composition path.
+    $layout = [SplitInput]::LoadKeyboardLayout('00000409', 0)
+    if ($layout -eq [IntPtr]::Zero -or ![SplitInput]::PostMessage($viewer.MainWindowHandle, 0x50, [IntPtr]::Zero, $layout)) {
+        throw 'Could not request the English keyboard layout for the test window'
+    }
+    Command 'toggle_split'
+    foreach ($different in @($false, $true)) {
+        foreach ($right in @($false, $true)) {
+            if ($different) {
+                if ($right) {
+                    Command 'swap_split_panes'
+                } else {
+                    Command 'focus_right_pane'
+                    Invoke-Viewer @('--nofocus', '--reuse-window', $second) | Out-Null
+                }
+            }
+            foreach ($linked in @($false, $true)) {
+                if ((State).linked_navigation -ne $linked) { Command 'toggle_linked_navigation' }
+                if ($right) { Send-SplitKey 0x48; Send-SearchKey 0x1B; Send-SplitKey 0x4C }
+                else { Send-SplitKey 0x4C; Send-SearchKey 0x1B; Send-SplitKey 0x48 }
+                Send-SearchKey 0x1B
+                Command 'goto_beginning'
+                $case = "different=$different right=$right linked=$linked"
+                $before = Get-SearchStage "$case before" $right
+                $reader = if ($right) { $before.secondary_pane } else { $before }
+                $other = if ($right) { $before } else { $before.secondary_pane }
+                $otherPath = if ($different) { $second } else { $first }
+                Confirm ([IO.Path]::GetFullPath($reader.document_path) -eq $first -and
+                    [IO.Path]::GetFullPath($other.document_path) -eq $otherPath) "$case has the expected PDFs"
+
+                # Exercise both default shortcuts through the Windows keyboard path.
+                if ($linked) { Send-SplitKey 0x46 } else { Send-SearchKey 0xBF }
+                $null = Get-SearchStage "$case open" $right -EditorValue ''
+                foreach ($letter in 'THE'.ToCharArray()) { Send-SearchKey ([byte]$letter) }
+                $null = Get-SearchStage "$case type" $right -EditorValue 'the'
+                Send-SearchKey 0x0D
+                $state = Get-SearchStage "$case Enter" $right
+                for ($i = 0; $i -lt 12; ++$i) {
+                    $reader = if ($right) { $state.secondary_pane } else { $state }
+                    if ($reader.num_search_results -gt 0) { break }
+                    Start-Sleep -Milliseconds 150
+                    $state = State
+                }
+                $result = Get-SearchStage "$case results" $right
+                $reader = if ($right) { $result.secondary_pane } else { $result }
+                $peer = if ($right) { $result } else { $result.secondary_pane }
+                Confirm ($reader.num_search_results -gt 0 -and !$peer.searching) "$case keeps search results in the origin"
+
+                Send-SearchKey 0x4E
+                $jump = Get-SearchStage "$case next" $right
+                $moved = if ($right) { $jump.secondary_pane } else { $jump }
+                $peer = if ($right) { $jump } else { $jump.secondary_pane }
+                Confirm ($moved.y_offset -ne $reader.y_offset -and $peer.y_offset -eq $other.y_offset) "$case next result moves only the origin"
+                Send-SearchKey 0x4E $true
+                $null = Get-SearchStage "$case previous" $right
+                Send-SearchKey 0x1B
+                $null = Get-SearchStage "$case clear results" $right
+                Send-SearchKey 0xBF
+                $null = Get-SearchStage "$case reopen" $right -EditorValue ''
+                Send-SearchKey 0x1B
+                $cancelled = Get-SearchStage "$case Esc" $right
+                $reader = if ($right) { $cancelled.secondary_pane } else { $cancelled }
+                Confirm (!$reader.searching) "$case Esc closes the editor without starting a search"
+            }
+        }
+    }
 }
 
 function Move-TestPointer([int]$x,[int]$y) {
@@ -288,6 +400,12 @@ try {
     $state = State
     Confirm (!$viewer.HasExited -and $state.document_path) 'Windows Qt viewer opened'
     Confirm ($state.document_path -like '*paper.pdf' -and !$state.secondary_pane) 'single pane opens PDF'
+    if ($NativeSearchOnly) {
+        Test-NativeSearch
+        Command 'close_window'
+        Confirm ($viewer.WaitForExit(12000) -and $viewer.ExitCode -eq 0) 'search test viewer exits normally'
+        return
+    }
     Command 'set_window_rect(80 60 1057 733);fit_to_page_width'
     $single = State
     Confirm-Viewport $single 'single reader uses actual canvas size'
