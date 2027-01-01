@@ -11,6 +11,9 @@
 #include <QApplication>
 
 #include <QFileInfo>
+#ifdef Q_OS_MACOS
+#include <QGestureEvent>
+#endif
 #include <QLabel>
 #include <QLayout>
 #include <QScrollBar>
@@ -69,6 +72,16 @@ MainWidget* MainWidget::active_pane() {
 
 bool MainWidget::eventFilter(QObject* object, QEvent* event) {
     if (object == opengl_widget && event->type() == QEvent::Resize) sync_reader_geometry();
+#ifdef Q_OS_MACOS
+    if (object == opengl_widget && event->type() == QEvent::Gesture) {
+        auto* gestures = static_cast<QGestureEvent*>(event);
+        if (auto* pinch = gestures->gesture(Qt::PinchGesture)) {
+            sync_reader_geometry();
+            gestures->accept(pinch);
+            return this->event(gestures);
+        }
+    }
+#endif
     if (object == scroll_bar && event->type() == QEvent::MouseButtonPress && split_owner()->split_pane_)
         activate_reader_pane(Qt::MouseFocusReason);
     return QWidget::eventFilter(object, event);

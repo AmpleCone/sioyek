@@ -15,7 +15,7 @@
 
 参考提交主线为 `7ad6392`（双栏）、`7c0efbb`（上下布局）、`cb4b4c1`（调整栏宽时保留相对倍率）、`badbd20`（联动）、`8718329`（物理像素和缓存倍率）及 `7efe654`（翻页边界）。会话和工作区布局可参考 `6f63bb5`。这些是对照点，当前分支采用选择性移植。
 
-**当前迭代，2027-01-01。** SV-007 已在 `feature/split-view` 修复（`1f2d41b`）。Windows 增量构建成功，原生键盘搜索八组通过，便携目录已部署该构建。`plugin/` 是原有未跟踪目录。
+**当前迭代，2027-01-01。** 基于 `e50451d` 完成 macOS 静态适配。Cocoa 请求 OpenGL 4.1 Core，各画布沿用全局共享上下文的请求格式。捏合交给光标下的阅读画布，精准滚动沿用触控板分支。Windows 最近已验证版本仍为 `1f2d41b`。本轮仅做源码与 diff 检查，macOS 构建和实机验证待进行。
 
 ## Implementation Overview
 
@@ -46,6 +46,7 @@
 - [ ] 切片渲染跨栏及缩放后的拼接质量，长时间阅读的 RSS 和 GPU 内存稳定性。
 - [ ] 两栏书签创建、跳转与共享，同文档标注同步、编辑 Portal、跨文档 Portal。
 - [ ] 跨不同 DPI 的物理显示器、触控板捏合、长时间异步扩展命令与副栏关闭并发。
+- [ ] macOS 实机验证左右及上下分栏、活动栏与搜索框焦点、Retina framebuffer、触控板滚动和捏合、全屏及副栏销毁。
 
 ### 未实现或与参考 fork 不同
 
@@ -110,6 +111,7 @@ pwsh -File .\scripts\test-split-view-windows.ps1 -Scale 0.5 -NativeSearchOnly
 | 2027-01-01 | `485fc87` 建立本记录，补录 SV-001–SV-006、参考提交和可复跑的回归基线。随后使用同一构建通过 HiDPI 切片像素回归 |
 | 2027-01-01 | 在 `2f87d38` 基线上登记 SV-007，梳理交互搜索、焦点及渲染回调，确认既有搜索测试覆盖缺口。现有 EXE 的定向调查受 IPC 超时阻塞，未改动功能源码 |
 | 2027-01-01 | `1f2d41b` 修复 SV-007。旧 EXE 通过窗口就绪检查和测试窗口英语键盘布局复现，修复后八组通过。首轮测试脚本在布置不同 PDF 时被现有文件路由选中已打开的栏，改为交换两栏再重跑通过。全套 DPI 和渲染回归沿用 `576c54b` 的记录 |
+| 2027-01-01 | macOS 静态适配。Qt Cocoa 将 3.3 请求归入 3.2 profile，现显式请求支持现有 GLSL 330 的 4.1 Core。按 Qt 的手势投递规则让每栏画布接收原生捏合，复用该栏的缩放逻辑。Cocoa 精准滚动按 Qt 事件来源识别，保留原滚动量和倍率计算。静态复核了焦点、窗口布局、DPR、共享纹理和副栏独立缓冲区。未编译或运行。 [Cocoa OpenGL 选型](https://raw.githubusercontent.com/qt/qtbase/dev/src/plugins/platforms/cocoa/qcocoaglcontext.mm) · [Qt 手势投递](https://codebrowser.dev/qt6/qtbase/src/widgets/kernel/qwidgetwindow.cpp.html) · [Cocoa 滚动事件](https://github.com/qt/qtbase/blob/dev/src/plugins/platforms/cocoa/qnsview_mouse.mm) |
 
 ## Next Steps
 

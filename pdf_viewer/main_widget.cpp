@@ -1351,7 +1351,12 @@ MainWidget::MainWidget(fz_context* mupdf_context,
     }
 
     grabGesture(Qt::TapAndHoldGesture, Qt::DontStartGestureOnChildren);
+#ifdef Q_OS_MACOS
+    // Cocoa delivers native gestures to the widget under the pointer.
+    opengl_widget->grabGesture(Qt::PinchGesture);
+#else
     grabGesture(Qt::PinchGesture, Qt::DontStartGestureOnChildren | Qt::ReceivePartialGestures);
+#endif
     QObject::connect((QGuiApplication*)QGuiApplication::instance(), &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
         if ((state == Qt::ApplicationState::ApplicationSuspended) || (state == Qt::ApplicationState::ApplicationInactive)) {
 #ifdef SIOYEK_ANDROID
@@ -3421,6 +3426,10 @@ void MainWidget::wheelEvent(QWheelEvent* wevent) {
     }
 
     bool is_touchpad = wevent->pointingDevice()->pointerType() == QPointingDevice::PointerType::Finger;
+#ifdef Q_OS_MACOS
+    // Cocoa also reports precise scrolling through mouse devices.
+    is_touchpad = is_touchpad || wevent->source() == Qt::MouseEventSynthesizedBySystem;
+#endif
 
     if (is_right_click_held_down){
         if (delta.y() > 0 && RIGHT_CLICK_SCROLL_UP_COMMAND.size() > 0) {

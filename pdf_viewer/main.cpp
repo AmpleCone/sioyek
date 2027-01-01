@@ -706,7 +706,12 @@ int main(int argc, char* args[]) {
     format.setVersion(3, 1);
 #else
     format.setRenderableType(QSurfaceFormat::OpenGL);
+#ifdef Q_OS_MACOS
+    // Cocoa maps a 3.3 request to its 3.2 profile, which only guarantees GLSL 150.
+    format.setVersion(4, 1);
+#else
     format.setVersion(3, 3);
+#endif
 #endif
 
     //    auto behaviour = format.swapBehavior();

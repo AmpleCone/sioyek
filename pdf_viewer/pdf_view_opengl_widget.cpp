@@ -766,19 +766,11 @@ PdfViewOpenGLWidget::PdfViewOpenGLWidget(DocumentView* document_view, PdfRendere
 {
     creation_time = QDateTime::currentDateTime();
 
-    QSurfaceFormat format;
-#ifdef SIOYEK_ANDROID
-    format.setVersion(3, 1);
-#else
-    format.setRenderableType(QSurfaceFormat::OpenGL);
-    format.setVersion(3, 3);
-#endif
-    //    format.setSwapBehavior(QSurfaceFormat::SwapBehavior::SingleBuffer);
-    //    format.setSwapInterval(0);
+    // Match the global share context's profile and version on every canvas.
+    QSurfaceFormat format = QSurfaceFormat::defaultFormat();
     // QOpenGLWidget uses the sample count for its framebuffer. Its shareable
     // OpenGL context does not require a multisampled surface.
     format.setSamples(config_manager->get_startup_msaa_samples());
-    format.setProfile(QSurfaceFormat::CoreProfile);
     this->setFormat(format);
 
     overview_half_width = OVERVIEW_SIZE[0];
