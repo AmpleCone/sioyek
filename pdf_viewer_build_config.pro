@@ -158,6 +158,7 @@ SOURCES += pdf_viewer/book.cpp \
            pdf_viewer/input.cpp \
            pdf_viewer/main.cpp \
            pdf_viewer/main_widget.cpp \
+           pdf_viewer/main_widget_split.cpp \
            pdf_viewer/pdf_renderer.cpp \
            pdf_viewer/pdf_view_opengl_widget.cpp \
            pdf_viewer/checksum.cpp \

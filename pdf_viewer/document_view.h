@@ -139,7 +139,7 @@ public:
     WindowPos document_to_window_pos_in_pixels_banded(DocumentPos doc_pos);
     NormalizedWindowRect document_to_window_rect(DocumentRect doc_rect);
     WindowRect document_to_window_irect(DocumentRect);
-    NormalizedWindowRect document_to_window_rect_pixel_perfect(DocumentRect doc_rect, int pixel_width, int pixel_height, bool banded = false);
+    NormalizedWindowRect document_to_window_rect_pixel_perfect(DocumentRect doc_rect, int physical_width, int physical_height, bool banded, float display_scale);
     DocumentPos window_to_document_pos(WindowPos window_pos);
     //DocumentPos window_to_document_pos_uncentered(WindowPos window_pos);
     AbsoluteDocumentPos window_to_absolute_document_pos(WindowPos window_pos);
@@ -172,7 +172,7 @@ public:
     void move_pages(int num_pages);
     void move_screens(int num_screens);
     void reset_doc_state();
-    void open_document(const std::wstring& doc_path, bool* invalid_flag, bool load_prev_state = true, std::optional<OpenedBookState> prev_state = {}, bool foce_load_dimensions = false);
+    void open_document(const std::wstring& doc_path, bool load_prev_state = true, std::optional<OpenedBookState> prev_state = {}, bool foce_load_dimensions = false);
     float get_page_offset(int page);
     void goto_offset_within_page(int page, float offset_y);
     void goto_page(int page);
@@ -214,6 +214,7 @@ public:
     std::vector<SmartViewCandidate> find_line_definitions();
     std::optional<std::wstring> get_selected_line_text();
     bool get_is_auto_resize_mode();
+    void set_auto_resize_mode(bool enabled) { is_auto_resize_mode = enabled; }
     void disable_auto_resize_mode();
     void readjust_to_screen();
     float get_half_screen_offset();

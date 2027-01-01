@@ -79,6 +79,7 @@ public:
     void set_next_requirement_with_string(std::wstring str);
 
     virtual void run();
+    MainWidget* interaction_reader() const { return widget; }
     virtual std::string get_name();
     virtual std::string get_pending_name();
     virtual std::string get_human_readable_name();
@@ -170,6 +171,7 @@ public:
     void reload_config_files(const Path& default_path, const std::vector<Path>& user_path);
     //std::vector<std::unique_ptr<Command>> handle_key(QKeyEvent* key_event, bool shift_pressed, bool control_pressed, bool alt_pressed ,int* num_repeats);
     int get_event_key(QKeyEvent* key_event, bool* shift_pressed, bool* control_pressed, bool* is_command_pressed, bool* alt_pressed);
+    void reset_key_sequence() { current_node = root; number_stack.clear(); }
     std::unique_ptr<Command> handle_key(MainWidget* w, QKeyEvent* key_event, bool shift_pressed, bool control_pressed, bool is_command_pressed, bool alt_pressed, int* num_repeats);
     std::unique_ptr<Command> get_menu_command(MainWidget* w, QKeyEvent* key_event, bool shift_pressed, bool control_pressed, bool command_pressed, bool alt_pressed);
     void delete_current_parse_tree(InputParseTreeNode* node_to_delete);

@@ -1,4 +1,5 @@
 #include <cmath>
+#include <limits>
 
 #include <qcolor.h>
 #include <QMouseEvent>
@@ -54,7 +55,6 @@ extern bool SHOULD_HIGHLIGHT_UNSELECTED_SEARCH;
 extern float UNSELECTED_SEARCH_HIGHLIGHT_COLOR[3];
 extern int KEYBOARD_SELECT_FONT_SIZE;
 extern float CUSTOM_COLOR_CONTRAST;
-extern float DISPLAY_RESOLUTION_SCALE;
 extern float KEYBOARD_SELECT_BACKGROUND_COLOR[4];
 extern float KEYBOARD_SELECT_TEXT_COLOR[4];
 extern bool ALPHABETIC_LINK_TAGS;
@@ -441,35 +441,33 @@ void PdfViewOpenGLWidget::initializeGL() {
         //    glBindVertexArray(0);
         //}
 
-        glGenBuffers(1, &shared_gl_objects.vertex_buffer_object);
-        glGenBuffers(1, &shared_gl_objects.uv_buffer_object);
-        glGenBuffers(1, &shared_gl_objects.line_points_buffer_object);
-
-        glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(g_quad_vertex), g_quad_vertex, GL_DYNAMIC_DRAW);
-
-        glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.uv_buffer_object);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(g_quad_uvs), g_quad_uvs, GL_DYNAMIC_DRAW);
-
     }
+
+    glGenBuffers(1, &vertex_buffer_object);
+    glGenBuffers(1, &uv_buffer_object);
+    glGenBuffers(1, &line_points_buffer_object);
+
+    glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_object);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(g_quad_vertex), g_quad_vertex, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, uv_buffer_object);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(g_quad_uvs), g_quad_uvs, GL_DYNAMIC_DRAW);
 
     //vertex array objects can not be shared for some reason!
     glGenVertexArrays(1, &vertex_array_object);
     glBindVertexArray(vertex_array_object);
 
-    glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
+    glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_object);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
 
-    glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.uv_buffer_object);
+    glBindBuffer(GL_ARRAY_BUFFER, uv_buffer_object);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, 0);
 }
 
 void PdfViewOpenGLWidget::resizeGL(int w, int h) {
-    glViewport(0, 0, w, h);
+    // resizeGL receives logical widget dimensions. Qt's framebuffer is physical.
+    glViewport(0, 0, qRound(w * devicePixelRatioF()), qRound(h * devicePixelRatioF()));
 
-    if (document_view) {
-        document_view->on_view_size_change(w, h);
-    }
+    if (is_helper && document_view) document_view->on_view_size_change(w, h);
 }
 
 void PdfViewOpenGLWidget::render_line_window(GLuint program, float gl_vertical_pos, std::optional<NormalizedWindowRect> ruler_rect) {
@@ -505,7 +503,7 @@ void PdfViewOpenGLWidget::render_line_window(GLuint program, float gl_vertical_p
     //glBufferData(GL_ARRAY_BUFFER, sizeof(line_data), line_data, GL_DYNAMIC_DRAW);
     //glDrawArrays(GL_LINES, 0, 2);
 
-    glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
+    glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_object);
     glBufferData(GL_ARRAY_BUFFER, sizeof(bar_data), bar_data, GL_DYNAMIC_DRAW);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
@@ -729,7 +727,7 @@ void PdfViewOpenGLWidget::render_scratchpad(QPainter* painter) {
     glDisable(GL_MULTISAMPLE);
 
     bind_default();
-    glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
+    glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_object);
     glUseProgram(shared_gl_objects.highlight_program);
 
     render_selected_rectangle();
@@ -769,19 +767,11 @@ PdfViewOpenGLWidget::PdfViewOpenGLWidget(DocumentView* document_view, PdfRendere
 {
     creation_time = QDateTime::currentDateTime();
 
-    QSurfaceFormat format;
-#ifdef SIOYEK_ANDROID
-    format.setVersion(3, 1);
-#else
-    format.setRenderableType(QSurfaceFormat::OpenGL);
-    format.setVersion(3, 3);
-#endif
-    //    format.setSwapBehavior(QSurfaceFormat::SwapBehavior::SingleBuffer);
-    //    format.setSwapInterval(0);
+    // Match the global share context's profile and version on every canvas.
+    QSurfaceFormat format = QSurfaceFormat::defaultFormat();
     // QOpenGLWidget uses the sample count for its framebuffer. Its shareable
     // OpenGL context does not require a multisampled surface.
     format.setSamples(config_manager->get_startup_msaa_samples());
-    format.setProfile(QSurfaceFormat::CoreProfile);
     this->setFormat(format);
 
     overview_half_width = OVERVIEW_SIZE[0];
@@ -803,6 +793,7 @@ PdfViewOpenGLWidget::PdfViewOpenGLWidget(DocumentView* document_view, PdfRendere
 }
 
 void PdfViewOpenGLWidget::cancel_search() {
+    pdf_renderer->cancel_search(&search_results_mutex);
     search_results.clear();
     current_search_result_index = -1;
     is_searching = false;
@@ -947,7 +938,7 @@ void PdfViewOpenGLWidget::render_overview(OverviewState overview) {
     std::optional<SearchResult> highlighted_result = get_current_search_result();
     // highlight the overview search result
     if (highlighted_result) {
-        glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
+        glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_object);
         glUseProgram(shared_gl_objects.highlight_program);
         glUniform3fv(shared_gl_objects.highlight_color_uniform_location, 1, config_manager->get_config<float>(L"search_highlight_color"));
         glUniform1f(shared_gl_objects.highlight_opacity_uniform_location, 0.3f);
@@ -958,7 +949,7 @@ void PdfViewOpenGLWidget::render_overview(OverviewState overview) {
         }
     }
     if (overview_highlights.size() > 0) {
-        glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
+        glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_object);
         glUseProgram(shared_gl_objects.highlight_program);
         glUniform3fv(shared_gl_objects.highlight_color_uniform_location, 1, config_manager->get_config<float>(L"search_highlight_color"));
         //glUniform3fv(g_shared_resources.highlight_color_uniform_location, 1, highlight_color_temp);
@@ -984,7 +975,7 @@ void PdfViewOpenGLWidget::draw_overview_background(){
 
     glUseProgram(shared_gl_objects.highlight_program);
     glEnableVertexAttribArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
+    glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_object);
     glBufferData(GL_ARRAY_BUFFER, sizeof(border_vertices), border_vertices, GL_DYNAMIC_DRAW);
     glUniform3fv(shared_gl_objects.highlight_color_uniform_location, 1, bg_color);
     glUniform1f(shared_gl_objects.highlight_opacity_uniform_location, 0.3f);
@@ -1034,6 +1025,10 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
     const bool use_lookahead = is_sliced && !in_overview && !document_view->is_presentation_mode();
     const auto& slice_request_area = use_lookahead ? reading_slice_lookahead : page_prefetch_margin;
 
+    // Keep the separator continuous across drawn slices and loading placeholders.
+    float rendered_page_x0 = std::numeric_limits<float>::infinity();
+    float rendered_page_x1 = -std::numeric_limits<float>::infinity();
+
     for (int i = 0; i < nh * nv; i++) {
         int v_index = i / nh;
         int h_index = i % nh;
@@ -1075,7 +1070,9 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             zoom_level,
             devicePixelRatioF(),
             &rendered_width,
-            &rendered_height);
+            &rendered_height,
+            false,
+            !pinch_preview);
 
         if (is_helper && !texture){
             is_helper_waiting_for_render = true;
@@ -1102,8 +1099,9 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
                  doc(in_overview)->get_page_height(page_number)
         });
 
+        const float raster_scale = zoom_level * devicePixelRatioF();
         WindowRect full_page_irect = fz_round_rect(fz_transform_rect(full_page_rect,
-            fz_scale(zoom_level, zoom_level)));
+            fz_scale(raster_scale, raster_scale)));
         PagelessDocumentRect page_content = full_page_rect;
         if (document_view->get_page_space_x() < 0) {
             if (page_number % 2 == 1) {
@@ -1174,26 +1172,10 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
         }
 
 
-#ifdef SIOYEK_QT6
-        float device_pixel_ratio = static_cast<float>(devicePixelRatio());
-#else
-        float device_pixel_ratio = QApplication::desktop()->devicePixelRatioF();
-#endif
-
-        if (DISPLAY_RESOLUTION_SCALE > 0) {
-            device_pixel_ratio *= DISPLAY_RESOLUTION_SCALE;
-        }
-
-        bool is_not_exact = true;
-        if ((full_page_irect.y1 - full_page_irect.y0) % nv == 0) {
-            is_not_exact = false;
-        }
-
-        NormalizedWindowRect window_rect = in_overview ? 
+        NormalizedWindowRect window_rect = in_overview ?
             document_to_overview_rect(DocumentRect(page_rect, page_number)) :
             document_view->document_to_window_rect_pixel_perfect(DocumentRect(page_rect, page_number),
-            static_cast<int>(rendered_width / device_pixel_ratio),
-            static_cast<int>(rendered_height / device_pixel_ratio), is_sliced);
+                rendered_width, rendered_height, is_sliced, devicePixelRatioF());
 
         rect_to_quad(window_rect, page_vertices);
 
@@ -1214,12 +1196,14 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
         glEnableVertexAttribArray(0);
         glEnableVertexAttribArray(1);
 
-        glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.uv_buffer_object);
+        glBindBuffer(GL_ARRAY_BUFFER, uv_buffer_object);
         glBufferData(GL_ARRAY_BUFFER, sizeof(g_quad_uvs), rotation_uvs[rotation_index], GL_DYNAMIC_DRAW);
 
-        glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
+        glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_object);
         glBufferData(GL_ARRAY_BUFFER, sizeof(page_vertices), page_vertices, GL_DYNAMIC_DRAW);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        rendered_page_x0 = std::min(rendered_page_x0, window_rect.x0);
+        rendered_page_x1 = std::max(rendered_page_x1, window_rect.x1);
         
         if (document_view->is_two_page_mode() && (stencils_allowed)) {
             disable_stencil();
@@ -1302,11 +1286,13 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             if (PAGE_SEPARATOR_WIDTH > 0) {
 
                 NormalizedWindowRect separator_window_rect = DocumentRect(separator_rect, page_number).to_window_normalized(document_view);
+                separator_window_rect.x0 = rendered_page_x0;
+                separator_window_rect.x1 = rendered_page_x1;
                 rect_to_quad(separator_window_rect, page_vertices);
 
                 glUniform3fv(shared_gl_objects.separator_background_color_uniform_location, 1, PAGE_SEPARATOR_COLOR);
 
-                glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
+                glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_object);
                 glBufferData(GL_ARRAY_BUFFER, sizeof(page_vertices), page_vertices, GL_DYNAMIC_DRAW);
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             }
@@ -1347,6 +1333,9 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
     //}
 
     painter->beginNativePainting();
+    glViewport(0, 0, qRound(width() * devicePixelRatioF()), qRound(height() * devicePixelRatioF()));
+    glActiveTexture(GL_TEXTURE0);
+    glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
     glDisable(GL_BLEND);
     glBindVertexArray(vertex_array_object);
@@ -1417,7 +1406,9 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
                         document_view->get_zoom_level(),
                         devicePixelRatioF(),
                         nullptr,
-                        nullptr);
+                        nullptr,
+                        true,
+                        !pinch_preview);
                 }
             }
             for (int i = 0; i < NUM_PRERENDERED_PREV_SLIDES; i++) {
@@ -1432,7 +1423,9 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
                         document_view->get_zoom_level(),
                         devicePixelRatioF(),
                         nullptr,
-                        nullptr);
+                        nullptr,
+                        true,
+                        !pinch_preview);
                 }
             }
         }
@@ -1497,7 +1490,9 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
                             document_view->get_zoom_level(),
                             devicePixelRatioF(),
                             nullptr,
-                            nullptr);
+                            nullptr,
+                            i > 0,
+                            !pinch_preview);
                     }
                 }
             }
@@ -1534,7 +1529,7 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
 #endif
 
 
-    glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
+    glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_object);
 
     search_results_mutex.lock();
     if (search_results.size() > 0) {
@@ -1625,9 +1620,7 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
 
         if (document_view->get_ruler_rect()){
             DocumentRect ruler_document_rect = document_view->get_ruler_rect()->to_document(doc());
-            int ruler_pixel_width = static_cast<int>(ruler_document_rect.rect.width() * document_view->get_zoom_level());
-            int ruler_pixel_height = static_cast<int>(ruler_document_rect.rect.height() * document_view->get_zoom_level());
-            ruler_rect = document_view->document_to_window_rect_pixel_perfect(ruler_document_rect, ruler_pixel_width, ruler_pixel_height, false);
+            ruler_rect = ruler_document_rect.to_window_normalized(document_view);
         }
 
         if ((!ruler_rect.has_value()) || (RULER_DISPLAY_MODE == L"slit")) {
@@ -1935,7 +1928,7 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
     painter->beginNativePainting();
     glBindVertexArray(vertex_array_object);
     bind_default();
-    glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
+    glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_object);
     glUseProgram(shared_gl_objects.highlight_program);
 
     render_text_highlights();
@@ -1970,8 +1963,8 @@ bool PdfViewOpenGLWidget::get_is_searching(float* prog) {
 
 void PdfViewOpenGLWidget::search_text(const std::wstring& text, SearchCaseSensitivity case_sensitive, bool regex, std::optional<std::pair<int, int>> range) {
 
-    if (!document_view) return;
-
+    if (!document_view || !document_view->get_document()) return;
+    cancel_search();
     search_results_mutex.lock();
     search_results.clear();
     current_search_result_index = -1;
@@ -2041,12 +2034,20 @@ void PdfViewOpenGLWidget::set_synctex_highlights(std::vector<DocumentRect> highl
 }
 
 void PdfViewOpenGLWidget::on_document_view_reset() {
+    cancel_search();
     this->synctex_highlights.clear();
 }
 
 PdfViewOpenGLWidget::~PdfViewOpenGLWidget() {
-    if (is_opengl_initialized) {
-        //glDeleteVertexArrays(1, &vertex_array_object);
+    pdf_renderer->cancel_search(&search_results_mutex);
+    if (is_opengl_initialized && context() && isValid()) {
+        makeCurrent();
+        if (QOpenGLContext::currentContext() == context()) {
+            glDeleteVertexArrays(1, &vertex_array_object);
+            const GLuint buffers[] = {vertex_buffer_object, uv_buffer_object, line_points_buffer_object};
+            glDeleteBuffers(3, buffers);
+        }
+        doneCurrent();
     }
 }
 
@@ -2493,7 +2494,7 @@ void PdfViewOpenGLWidget::render_transparent_background() {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-    glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
+    glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_object);
     glBufferData(GL_ARRAY_BUFFER, sizeof(bar_data), bar_data, GL_DYNAMIC_DRAW);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
@@ -2524,7 +2525,7 @@ void PdfViewOpenGLWidget::draw_stencil_rects(const std::vector<NormalizedWindowR
 
     glUseProgram(shared_gl_objects.stencil_program);
     glEnableVertexAttribArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
+    glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_object);
     glBufferData(GL_ARRAY_BUFFER, window_rects.size() * sizeof(float), window_rects.data(), GL_DYNAMIC_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, rects.size() * 6);
     glDisableVertexAttribArray(0);
@@ -2850,16 +2851,16 @@ std::map<int, std::vector<MarkedDataRect>> PdfViewOpenGLWidget::get_marked_data_
 }
 
 void PdfViewOpenGLWidget::bind_points(const std::vector<float>& points) {
-    glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.line_points_buffer_object);
+    glBindBuffer(GL_ARRAY_BUFFER, line_points_buffer_object);
     glBufferData(GL_ARRAY_BUFFER, sizeof(points[0]) * points.size(), &points[0], GL_DYNAMIC_DRAW);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
 }
 
 void PdfViewOpenGLWidget::bind_default() {
-    glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
+    glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_object);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
 
-    glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.uv_buffer_object);
+    glBindBuffer(GL_ARRAY_BUFFER, uv_buffer_object);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, 0);
 }
 
