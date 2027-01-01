@@ -299,7 +299,7 @@ extern bool MACOS_HIDE_TITLEBAR;
 #endif
 
 MainWidget* get_window_with_window_id(int window_id) {
-    for (auto window : windows) {
+    for (auto window : MainWidget::reader_panes()) {
         if (window->get_window_id() == window_id) return window;
     }
     return nullptr;
@@ -483,65 +483,54 @@ public:
 };
 
 
-void MainWidget::resizeEvent(QResizeEvent* resize_event) {
-    QWidget::resizeEvent(resize_event);
+void MainWidget::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    sync_reader_geometry();
+}
 
-    main_window_width = pdf_splitter_ ? central_widget->width() : width();
-    main_window_height = pdf_splitter_ ? central_widget->height() : height();
+QPoint MainWidget::reader_point(QPoint window_point) const {
+    return opengl_widget ? opengl_widget->mapFrom(this, window_point) : window_point;
+}
 
-    if (scratchpad) {
-        scratchpad->on_view_size_change(resize_event->size().width(), resize_event->size().height());
-        invalidate_render();
-    }
-    if (!split_owner()->resizing_split_ && main_document_view->get_is_auto_resize_mode()) {
+void MainWidget::sync_reader_geometry() {
+    if (!opengl_widget || !main_document_view || !scroll_bar) return;
+    const QRect geometry(opengl_widget->mapTo(this, QPoint()), opengl_widget->size());
+    if (geometry == reader_geometry_ || geometry.isEmpty()) return;
+    const QRect old_geometry = reader_geometry_;
+    reader_geometry_ = geometry;
+    main_window_width = geometry.width();
+    main_window_height = geometry.height();
+    main_document_view->on_view_size_change(main_window_width, main_window_height);
+
+    const bool layout_transition = split_owner()->resizing_split_;
+    if (is_scratchpad_mode()) scratchpad->on_view_size_change(main_window_width, main_window_height);
+    if (!layout_transition && doc() && main_document_view->get_is_auto_resize_mode()) {
+        const auto offset = main_document_view->get_offsets();
         main_document_view->fit_to_page_width();
-        main_document_view->set_offset_y(main_window_height / 2 / main_document_view->get_zoom_level());
+        main_document_view->set_auto_resize_mode(true);
+        main_document_view->set_offsets(offset.x, offset.y);
     }
 
-    int status_bar_height = get_status_bar_height();
-
-    if (text_command_line_edit_container != nullptr) {
-        text_command_line_edit_container->move(0, 0);
-        text_command_line_edit_container->resize(main_window_width, status_bar_height);
-    }
-
-    if (status_label != nullptr) {
-        status_label->move(0, main_window_height - status_bar_height);
-        status_label->resize(main_window_width, status_bar_height);
-        if (should_show_status_label()) {
-            status_label->show();
-        }
-    }
-
+    const int status_height = get_status_bar_height();
+    text_command_line_edit_container->setGeometry(geometry.x(), geometry.y(), main_window_width, status_height);
+    status_label->setGeometry(geometry.x(), geometry.bottom() + 1 - status_height, main_window_width, status_height);
     update_command_hints_position();
 
-    if ((main_document_view->get_document() != nullptr) && (main_document_view->get_zoom_level() == 0)) {
-        main_document_view->fit_to_page_width();
-        update_current_history_index();
+    QResizeEvent event(geometry.size(), old_geometry.size());
+    for (auto item : current_widget_stack) QCoreApplication::postEvent(item, event.clone());
+    if (text_selection_buttons_) QCoreApplication::postEvent(get_text_selection_buttons(), event.clone());
+    if (search_buttons_) QCoreApplication::postEvent(get_search_buttons(), event.clone());
+    if (highlight_buttons_) QCoreApplication::postEvent(get_highlight_buttons(), event.clone());
+    if (draw_controls_) QCoreApplication::postEvent(get_draw_controls(), event.clone());
+    if (!layout_transition && !RESIZE_COMMAND.empty() && !reader_resize_command_pending_) {
+        reader_resize_command_pending_ = true;
+        QTimer::singleShot(0, this, [this] {
+            reader_resize_command_pending_ = false;
+            if (isVisible() && !split_owner()->resizing_split_) execute_macro_if_enabled(RESIZE_COMMAND);
+        });
     }
-
-    if ((current_widget_stack.size() > 0)) {
-        for (auto w : current_widget_stack) {
-            QCoreApplication::postEvent(w, resize_event->clone());
-        }
-    }
-
-    if (text_selection_buttons_) {
-        QCoreApplication::postEvent(get_text_selection_buttons(), resize_event->clone());
-    }
-    if (search_buttons_) {
-        QCoreApplication::postEvent(get_search_buttons(), resize_event->clone());
-    }
-    if (highlight_buttons_) {
-        QCoreApplication::postEvent(get_highlight_buttons(), resize_event->clone());
-    }
-    if (draw_controls_) {
-        QCoreApplication::postEvent(get_draw_controls(), resize_event->clone());
-    }
-    if (!split_owner()->resizing_split_ && RESIZE_COMMAND.size() > 0) {
-        execute_macro_if_enabled(RESIZE_COMMAND);
-    }
-
+    if (!layout_transition && split_owner()->split_pane_) update_split_focus();
+    invalidate_render();
 }
 
 void MainWidget::set_overview_position(int page, float offset, std::optional<std::string> overview_type) {
@@ -616,7 +605,7 @@ void MainWidget::mouseMoveEvent(QMouseEvent* mouse_event) {
     }
 
     if (should_draw(false) && is_drawing) {
-        handle_drawing_move(mouse_event->pos(), -1.0f);
+        handle_drawing_move(reader_point(mouse_event->pos()), -1.0f);
         validate_render();
         return;
     }
@@ -634,14 +623,14 @@ void MainWidget::mouseMoveEvent(QMouseEvent* mouse_event) {
         }
     }
 
-    WindowPos mpos(mouse_event->pos());
+    WindowPos mpos(reader_point(mouse_event->pos()));
     AbsoluteDocumentPos abs_mpos = get_window_abspos(mpos);
     NormalizedWindowPos normal_mpos = mpos.to_window_normalized(main_document_view);
 
     if (freehand_drawing_move_data) {
         // update temp drawings of opengl widget
         //AbsoluteDocumentPos mouse_abspos = WindowPos(mouse_event->pos()).to_absolute(main_document_view);
-        AbsoluteDocumentPos mouse_abspos = get_window_abspos(WindowPos(mouse_event->pos()));
+        AbsoluteDocumentPos mouse_abspos = get_window_abspos(WindowPos(reader_point(mouse_event->pos())));
         opengl_widget->moving_drawings.clear();
         opengl_widget->moving_pixmaps.clear();
         move_selected_drawings(mouse_abspos, opengl_widget->moving_drawings, opengl_widget->moving_pixmaps);
@@ -671,7 +660,7 @@ void MainWidget::mouseMoveEvent(QMouseEvent* mouse_event) {
             update_position_buffer();
         }
         if (was_last_mouse_down_in_ruler_next_rect || was_last_mouse_down_in_ruler_prev_rect) {
-            WindowPos current_window_pos = { mouse_event->pos().x(), mouse_event->pos().y() };
+            WindowPos current_window_pos(reader_point(mouse_event->pos()));
             int distance = current_window_pos.manhattan(ruler_moving_last_window_pos);
             ruler_moving_last_window_pos = current_window_pos;
             ruler_moving_distance_traveled += distance;
@@ -709,7 +698,7 @@ void MainWidget::mouseMoveEvent(QMouseEvent* mouse_event) {
 
     // if the mouse has moved too much when pressing middle mouse button, we assume that the user wants to drag
     // instead of smart jump
-    if (QGuiApplication::mouseButtons() & Qt::MouseButton::MiddleButton) {
+    if (middle_button_down_ && (QGuiApplication::mouseButtons() & Qt::MouseButton::MiddleButton)) {
         if ((!bookmark_move_data.has_value()) && (!portal_move_data.has_value())) {
             if ((mpos.manhattan(last_mouse_down_window_pos)) > 50) {
                 is_dragging = true;
@@ -941,7 +930,6 @@ MainWidget::MainWidget(fz_context* mupdf_context,
 
     central_widget = new QWidget(this);
     central_widget->setMouseTracking(true);
-    central_widget->installEventFilter(this);
 
     inverse_search_command = INVERSE_SEARCH_COMMAND;
     this->pdf_renderer = pdf_renderer;
@@ -1277,7 +1265,7 @@ MainWidget::MainWidget(fz_context* mupdf_context,
             validate_ui();
         }
 
-        if (QGuiApplication::mouseButtons() & Qt::MouseButton::MiddleButton) {
+        if (middle_button_down_ && (QGuiApplication::mouseButtons() & Qt::MouseButton::MiddleButton)) {
             if ((last_middle_down_time.msecsTo(QTime::currentTime()) > 200) && (!is_middle_click_being_used())) {
                 if ((!middle_click_hold_command_already_executed) && (!is_moving_annotations())) {
                     execute_macro_if_enabled(HOLD_MIDDLE_CLICK_COMMAND);
@@ -1352,6 +1340,11 @@ MainWidget::MainWidget(fz_context* mupdf_context,
 
 
     scroll_bar->hide();
+    scroll_bar->setFocusPolicy(Qt::NoFocus);
+    setFocusPolicy(Qt::StrongFocus);
+    opengl_widget->installEventFilter(this);
+    scroll_bar->installEventFilter(this);
+    sync_reader_geometry();
 
     if (SHOULD_HIGHLIGHT_LINKS) {
         opengl_widget->set_highlight_links(true, false);
@@ -1734,6 +1727,11 @@ void MainWidget::handle_escape() {
 }
 
 void MainWidget::keyPressEvent(QKeyEvent* kevent) {
+    auto pane = reader_for_key_event();
+    if (pane != this) {
+        pane->key_event(false, kevent, kevent->isAutoRepeat());
+        return;
+    }
     if (TOUCH_MODE) {
         if (kevent->key() == Qt::Key_Back) {
             if (current_widget_stack.size() > 0) {
@@ -1748,7 +1746,7 @@ void MainWidget::keyPressEvent(QKeyEvent* kevent) {
 }
 
 void MainWidget::keyReleaseEvent(QKeyEvent* kevent) {
-    key_event(true, kevent, kevent->isAutoRepeat());
+    reader_for_key_event()->key_event(true, kevent, kevent->isAutoRepeat());
 }
 
 void MainWidget::validate_render() {
@@ -1890,7 +1888,7 @@ void MainWidget::validate_render() {
     }
     if (is_moving()) {
         is_render_invalidated = true;
-        if (!hasFocus()) { // stop scrolling if the windows doesn't have focus
+        if (!isActiveWindow() || split_owner()->active_pane() != this) {
             set_fixed_velocity(0, 0);
         }
     }
@@ -1931,7 +1929,7 @@ void MainWidget::on_config_file_changed(ConfigManager* new_config) {
     //status_label->setStyleSheet(get_status_stylesheet());
 
     int status_bar_height = get_status_bar_height();
-    status_label->move(0, main_window_height - status_bar_height);
+    status_label->move(reader_geometry_.x(), reader_geometry_.bottom() + 1 - status_bar_height);
     status_label->resize(size().width(), status_bar_height);
     update_command_hints_position();
 
@@ -2099,11 +2097,7 @@ void MainWidget::open_document(const std::wstring& path, std::optional<float> of
         main_document_view->persist(true);
     }
 
-    if (main_document_view->get_view_width() > main_window_width) {
-        main_window_width = main_document_view->get_view_width();
-    }
-
-    main_document_view->on_view_size_change(main_window_width, main_window_height);
+    sync_reader_geometry();
     main_document_view->open_document(path);
     if (!doc()){
         // failed to open document
@@ -2202,7 +2196,7 @@ void MainWidget::open_document_at_location(const Path& path_,
         show_error_message(L"Could not open file2: " + path);
     }
     else {
-        main_document_view->on_view_size_change(main_window_width, main_window_height);
+        sync_reader_geometry();
 
         AbsoluteDocumentPos absolute_pos = DocumentPos{ page, x_loc.value_or(0), y_loc.value_or(0) }.to_absolute(doc());
 
@@ -2254,6 +2248,7 @@ bool MainWidget::handle_command_types(std::unique_ptr<Command> new_command, int 
 }
 
 void MainWidget::key_event(bool released, QKeyEvent* kevent, bool is_auto_repeat) {
+    sync_reader_geometry();
 
     if (released && (!is_auto_repeat)) {
         set_last_performed_command({});
@@ -2538,7 +2533,7 @@ void MainWidget::handle_left_click(WindowPos click_pos, bool down, bool is_shift
     if (selected_freehand_drawings) {
 
         //AbsoluteDocumentPos mpos_absolute = WindowPos(mapFromGlobal(QCursor::pos())).to_absolute(main_document_view);
-        AbsoluteDocumentPos mpos_absolute = get_window_abspos(WindowPos(mapFromGlobal(QCursor::pos())));
+        AbsoluteDocumentPos mpos_absolute = get_window_abspos(WindowPos(opengl_widget->mapFromGlobal(QCursor::pos())));
 
         if (selected_freehand_drawings->selection_absrect.contains(mpos_absolute)) {
             handle_freehand_drawing_selection_click(mpos_absolute);
@@ -2900,7 +2895,7 @@ void MainWidget::set_main_document_view_state(DocumentViewState new_view_state) 
         //setwindowtitle(qstring::fromstdwstring(new_view_state.document_path));
     }
 
-    main_document_view->on_view_size_change(main_window_width, main_window_height);
+    sync_reader_geometry();
     main_document_view->set_book_state(new_view_state.book_state);
 }
 
@@ -3123,6 +3118,7 @@ TextUnderPointerInfo MainWidget::find_location_of_text_under_pointer(DocumentPos
 }
 
 void MainWidget::mouseReleaseEvent(QMouseEvent* mevent) {
+    if (mevent->button() == Qt::MiddleButton) middle_button_down_ = false;
 
     bool is_shift_pressed = QGuiApplication::keyboardModifiers().testFlag(Qt::KeyboardModifier::ShiftModifier);
     bool is_control_pressed = QGuiApplication::keyboardModifiers().testFlag(Qt::KeyboardModifier::ControlModifier);
@@ -3131,7 +3127,7 @@ void MainWidget::mouseReleaseEvent(QMouseEvent* mevent) {
 
 
     if (is_drawing) {
-        finish_drawing(mevent->pos());
+        finish_drawing(reader_point(mevent->pos()));
         invalidate_render();
         return;
     }
@@ -3142,7 +3138,7 @@ void MainWidget::mouseReleaseEvent(QMouseEvent* mevent) {
 
     if (TOUCH_MODE) {
 
-        pdf_renderer->no_rerender = false;
+        opengl_widget->pinch_preview = false;
     }
 
     if (is_rotated()) {
@@ -3165,7 +3161,7 @@ void MainWidget::mouseReleaseEvent(QMouseEvent* mevent) {
             execute_macro_if_enabled(ALT_CLICK_COMMAND);
         }
         else {
-            handle_left_click({ mevent->pos().x(), mevent->pos().y() }, false, is_shift_pressed, is_control_pressed, is_command_pressed, is_alt_pressed);
+            handle_left_click(WindowPos(reader_point(mevent->pos())), false, is_shift_pressed, is_control_pressed, is_command_pressed, is_alt_pressed);
             if (is_select_highlight_mode && (main_document_view->selected_character_rects.size() > 0)) {
                 main_document_view->add_highlight(selection_begin, selection_end, select_highlight_type);
                 clear_selected_text();
@@ -3192,7 +3188,7 @@ void MainWidget::mouseReleaseEvent(QMouseEvent* mevent) {
             execute_macro_if_enabled(ALT_RIGHT_CLICK_COMMAND);
         }
         else {
-            handle_right_click({ mevent->pos().x(), mevent->pos().y() }, false, is_shift_pressed, is_control_pressed, is_command_pressed, is_alt_pressed);
+            handle_right_click(WindowPos(reader_point(mevent->pos())), false, is_shift_pressed, is_control_pressed, is_command_pressed, is_alt_pressed);
         }
     }
 
@@ -3218,7 +3214,7 @@ void MainWidget::mouseReleaseEvent(QMouseEvent* mevent) {
                         execute_macro_if_enabled(MIDDLE_CLICK_COMMAND);
                     }
                     else{
-                        smart_jump_under_pos({ mevent->pos().x(), mevent->pos().y() });
+                        smart_jump_under_pos(WindowPos(reader_point(mevent->pos())));
                     }
                 }
             }
@@ -3252,7 +3248,7 @@ int MainWidget::update_recent_clicks(AbsoluteDocumentPos mouse_abspos) {
 
 void MainWidget::mouseDoubleClickEvent(QMouseEvent* mevent) {
     if (!TOUCH_MODE) {
-        WindowPos click_pos = { mevent->pos().x(), mevent->pos().y() };
+        WindowPos click_pos = WindowPos(reader_point(mevent->pos()));
         AbsoluteDocumentPos mouse_abspos = main_document_view->window_to_absolute_document_pos(click_pos);
 
         if (mevent->button() == Qt::MouseButton::LeftButton) {
@@ -3295,7 +3291,8 @@ void MainWidget::handle_triple_click(AbsoluteDocumentPos mouse_abspos) {
 }
 
 void MainWidget::mousePressEvent(QMouseEvent* mevent) {
-    if (split_owner()->split_pane_) setFocus(Qt::MouseFocusReason);
+    if (split_owner()->split_pane_) activate_reader_pane(Qt::MouseFocusReason);
+    sync_reader_geometry();
     bool is_shift_pressed = QGuiApplication::keyboardModifiers().testFlag(Qt::KeyboardModifier::ShiftModifier);
     bool is_control_pressed = QGuiApplication::keyboardModifiers().testFlag(Qt::KeyboardModifier::ControlModifier);
     bool is_command_pressed = QGuiApplication::keyboardModifiers().testFlag(Qt::KeyboardModifier::MetaModifier);
@@ -3307,7 +3304,7 @@ void MainWidget::mousePressEvent(QMouseEvent* mevent) {
     }
 
     if (!TOUCH_MODE && mevent->button() == Qt::MouseButton::LeftButton) {
-        QPoint local_mpos = mapFromGlobal(QCursor::pos());
+        QPoint local_mpos = opengl_widget->mapFromGlobal(QCursor::pos());
         AbsoluteDocumentPos current_pos = WindowPos(local_mpos).to_absolute(main_document_view);
         int count = update_recent_clicks(current_pos);
 
@@ -3318,17 +3315,19 @@ void MainWidget::mousePressEvent(QMouseEvent* mevent) {
     }
 
     if (mevent->button() == Qt::MouseButton::LeftButton) {
-        handle_left_click({ mevent->pos().x(), mevent->pos().y() }, true, is_shift_pressed, is_control_pressed, is_command_pressed, is_alt_pressed);
+        handle_left_click(WindowPos(reader_point(mevent->pos())), true, is_shift_pressed, is_control_pressed, is_command_pressed, is_alt_pressed);
     }
 
     if (mevent->button() == Qt::MouseButton::RightButton) {
-        handle_right_click({ mevent->pos().x(), mevent->pos().y() }, true, is_shift_pressed, is_control_pressed, is_command_pressed, is_alt_pressed);
+        handle_right_click(WindowPos(reader_point(mevent->pos())), true, is_shift_pressed, is_control_pressed, is_command_pressed, is_alt_pressed);
     }
 
     if (mevent->button() == Qt::MouseButton::MiddleButton) {
+        if (!doc()) return;
+        middle_button_down_ = true;
         last_middle_down_time = QTime::currentTime();
         middle_click_hold_command_already_executed = false;
-        last_mouse_down_window_pos = WindowPos{ mevent->pos().x(), mevent->pos().y() };
+        last_mouse_down_window_pos = WindowPos(reader_point(mevent->pos()));
         last_mouse_down_document_virtual_offset = dv()->get_virtual_offset();
 
         AbsoluteDocumentPos abs_mpos = dv()->window_to_absolute_document_pos(last_mouse_down_window_pos);
@@ -3366,21 +3365,24 @@ void MainWidget::mousePressEvent(QMouseEvent* mevent) {
 void MainWidget::wheelEvent(QWheelEvent* wevent) {
 
     if (IGNORE_SCROLL_EVENTS) return;
+    sync_reader_geometry();
+    const auto angle = wevent->angleDelta();
+    const auto pixels = wevent->pixelDelta();
+    // Normalize precision touchpad input only when Qt provides no wheel angle.
+    const QPointF delta(angle.x() ? angle.x() : pixels.x() * (120.0 / 72.0),
+                        angle.y() ? angle.y() : pixels.y() * (120.0 / 72.0));
+    if (delta.isNull()) return;
 
     float vertical_move_amount = VERTICAL_MOVE_AMOUNT * TOUCHPAD_SENSITIVITY;
     float horizontal_move_amount = HORIZONTAL_MOVE_AMOUNT * TOUCHPAD_SENSITIVITY;
 
-    if (main_document_view_has_document()) {
-        main_document_view->disable_auto_resize_mode();
-    }
-
-    bool is_control_pressed = QApplication::queryKeyboardModifiers().testFlag(Qt::ControlModifier) ||
-        QApplication::queryKeyboardModifiers().testFlag(Qt::MetaModifier);
+    bool is_control_pressed = wevent->modifiers().testFlag(Qt::ControlModifier) ||
+        wevent->modifiers().testFlag(Qt::MetaModifier);
     bool is_right_click_held_down = (QApplication::mouseButtons().testFlag(Qt::RightButton));
     bool is_left_click_held_down = (QApplication::mouseButtons().testFlag(Qt::LeftButton));
     bool zoom_p = is_control_pressed;
 
-    bool is_shift_pressed = QApplication::queryKeyboardModifiers().testFlag(Qt::ShiftModifier);
+    bool is_shift_pressed = wevent->modifiers().testFlag(Qt::ShiftModifier);
     bool is_visual_mark_mode = main_document_view->is_ruler_mode() && visual_scroll_mode;
     bool scroll_horizontally_p = is_shift_pressed;
 
@@ -3393,13 +3395,13 @@ void MainWidget::wheelEvent(QWheelEvent* wevent) {
     int y = wevent->pos().y();
 #endif
 
-    WindowPos mouse_window_pos = { x, y };
+    WindowPos mouse_window_pos(reader_point(QPoint(x, y)));
     auto [normal_x, normal_y] = main_document_view->window_to_normalized_window_pos(mouse_window_pos);
 
 #ifdef SIOYEK_QT6
-    int num_repeats = abs(wevent->angleDelta().y() / 120);
-    float num_repeats_f_y = abs(wevent->angleDelta().y() / 120.0);
-    float num_repeats_f_x = abs(wevent->angleDelta().x() / 120.0);
+    int num_repeats = static_cast<int>(std::abs(delta.y() / 120.0));
+    float num_repeats_f_y = std::abs(delta.y() / 120.0);
+    float num_repeats_f_x = std::abs(delta.x() / 120.0);
     if (!FREE_TOUCHPAD_MOVEMENT){
         if (std::abs(num_repeats_f_x) > std::abs(num_repeats_f_y)){
             num_repeats_f_y = 0;
@@ -3420,21 +3422,21 @@ void MainWidget::wheelEvent(QWheelEvent* wevent) {
     bool is_touchpad = wevent->pointingDevice()->pointerType() == QPointingDevice::PointerType::Finger;
 
     if (is_right_click_held_down){
-        if (wevent->angleDelta().y() > 0 && RIGHT_CLICK_SCROLL_UP_COMMAND.size() > 0) {
+        if (delta.y() > 0 && RIGHT_CLICK_SCROLL_UP_COMMAND.size() > 0) {
             execute_macro_if_enabled(RIGHT_CLICK_SCROLL_UP_COMMAND);
             return;
         }
-        else if (wevent->angleDelta().y() < 0 && RIGHT_CLICK_SCROLL_DOWN_COMMAND.size() > 0) {
+        else if (delta.y() < 0 && RIGHT_CLICK_SCROLL_DOWN_COMMAND.size() > 0) {
             execute_macro_if_enabled(RIGHT_CLICK_SCROLL_DOWN_COMMAND);
             return;
         }
     }
     if (is_left_click_held_down){
-        if (wevent->angleDelta().y() > 0 && LEFT_CLICK_SCROLL_UP_COMMAND.size() > 0) {
+        if (delta.y() > 0 && LEFT_CLICK_SCROLL_UP_COMMAND.size() > 0) {
             execute_macro_if_enabled(LEFT_CLICK_SCROLL_UP_COMMAND);
             return;
         }
-        else if (wevent->angleDelta().y() < 0 && LEFT_CLICK_SCROLL_DOWN_COMMAND.size() > 0) {
+        else if (delta.y() < 0 && LEFT_CLICK_SCROLL_DOWN_COMMAND.size() > 0) {
             execute_macro_if_enabled(LEFT_CLICK_SCROLL_DOWN_COMMAND);
             return;
         }
@@ -3444,18 +3446,18 @@ void MainWidget::wheelEvent(QWheelEvent* wevent) {
         if (opengl_widget->get_overview_page()) {
             if (opengl_widget->is_window_point_in_overview({ normal_x, normal_y })) {
                 if (is_touchpad){
-                    if (wevent->angleDelta().y() > 0) {
+                    if (delta.y() > 0) {
                         scroll_overview_vertical(-72.0f * vertical_move_amount * num_repeats_f_y);
                     }
-                    if (wevent->angleDelta().y() < 0) {
+                    if (delta.y() < 0) {
                         scroll_overview_vertical(72.0f * vertical_move_amount * num_repeats_f_y);
                     }
                 }
                 else{
-                    if (wevent->angleDelta().y() > 0) {
+                    if (delta.y() > 0) {
                         scroll_overview(-1);
                     }
-                    if (wevent->angleDelta().y() < 0) {
+                    if (delta.y() < 0) {
                         scroll_overview(1);
                     }
 
@@ -3463,7 +3465,7 @@ void MainWidget::wheelEvent(QWheelEvent* wevent) {
             }
             else {
                 if (ALLOW_MAIN_VIEW_SCROLL_WHILE_IN_OVERVIEW) {
-                    if (wevent->angleDelta().y() > 0) {
+                    if (delta.y() > 0) {
                         move_vertical(-72.0f * vertical_move_amount * num_repeats_f_y);
                     }
                     else {
@@ -3472,10 +3474,10 @@ void MainWidget::wheelEvent(QWheelEvent* wevent) {
                     update_scrollbar();
                 }
                 else {
-                    if (wevent->angleDelta().y() > 0) {
+                    if (delta.y() > 0) {
                         goto_ith_next_overview(-1);
                     }
-                    if (wevent->angleDelta().y() < 0) {
+                    if (delta.y() < 0) {
                         goto_ith_next_overview(1);
                     }
                 }
@@ -3484,7 +3486,7 @@ void MainWidget::wheelEvent(QWheelEvent* wevent) {
         }
         else {
 
-            if (wevent->angleDelta().y() > 0) {
+            if (delta.y() > 0) {
 
                 if (is_visual_mark_mode) {
                     if (opengl_widget->get_overview_page()) {
@@ -3511,7 +3513,7 @@ void MainWidget::wheelEvent(QWheelEvent* wevent) {
                     // return;
                 }
             }
-            if (wevent->angleDelta().y() < 0) {
+            if (delta.y() < 0) {
 
                 if (is_visual_mark_mode) {
                     if (opengl_widget->get_overview_page()) {
@@ -3540,11 +3542,11 @@ void MainWidget::wheelEvent(QWheelEvent* wevent) {
 
             float inverse_factor = INVERTED_HORIZONTAL_SCROLLING ? -1.0f : 1.0f;
 
-            if (wevent->angleDelta().x() > 0) {
+            if (delta.x() > 0) {
                 move_horizontal(72.0f * horizontal_move_amount * num_repeats_f_x * inverse_factor);
                 return;
             }
-            if (wevent->angleDelta().x() < 0) {
+            if (delta.x() < 0) {
                 move_horizontal(-72.0f * horizontal_move_amount * num_repeats_f_x * inverse_factor);
                 return;
             }
@@ -3552,8 +3554,9 @@ void MainWidget::wheelEvent(QWheelEvent* wevent) {
     }
 
     if (zoom_p) {
+        if (num_repeats_f_y == 0) return;
         float zoom_factor = 1.0f + num_repeats_f_y * (SCROLL_ZOOM_INC_FACTOR - 1.0f);
-        zoom(mouse_window_pos, zoom_factor, wevent->angleDelta().y() > 0);
+        zoom(mouse_window_pos, zoom_factor, delta.y() > 0);
         return;
     }
     if (scroll_horizontally_p) {
@@ -3565,32 +3568,32 @@ void MainWidget::wheelEvent(QWheelEvent* wevent) {
 #endif
         if (is_macos){
             if (is_touchpad){
-                if (wevent->angleDelta().y() > 0) {
+                if (delta.y() > 0) {
                     move_horizontal(-72.0f * horizontal_move_amount * num_repeats_f_y * inverse_factor);
                     return;
                 }
-                if (wevent->angleDelta().y() < 0) {
+                if (delta.y() < 0) {
                     move_horizontal(72.0f * horizontal_move_amount * num_repeats_f_y * inverse_factor);
                     return;
                 }
             }
             else{
-                if (wevent->angleDelta().x() > 0) {
+                if (delta.x() > 0) {
                     move_horizontal(-72.0f * horizontal_move_amount * num_repeats_f_x * inverse_factor);
                     return;
                 }
-                if (wevent->angleDelta().x() < 0) {
+                if (delta.x() < 0) {
                     move_horizontal(72.0f * horizontal_move_amount * num_repeats_f_x * inverse_factor);
                     return;
                 }
             }
         }
         else{
-            if (wevent->angleDelta().y() > 0) {
+            if (delta.y() > 0) {
                 move_horizontal(-72.0f * horizontal_move_amount * num_repeats_f_y * inverse_factor);
                 return;
             }
-            if (wevent->angleDelta().y() < 0) {
+            if (delta.y() < 0) {
                 move_horizontal(72.0f * horizontal_move_amount * num_repeats_f_y * inverse_factor);
                 return;
             }
@@ -5115,10 +5118,10 @@ void MainWidget::set_inverse_search_command(const std::wstring& new_command) {
 
 void MainWidget::focusInEvent(QFocusEvent* ev) {
     auto owner = split_owner();
-    if (owner->split_pane_) {
-        if (owner->active_pane() != this) input_handler->reset_key_sequence();
-        owner->focused_pane_ = this;
-        owner->update_split_focus();
+    if (owner->split_pane_ && !owner->resizing_split_ &&
+        (ev->reason() == Qt::MouseFocusReason || ev->reason() == Qt::TabFocusReason ||
+         ev->reason() == Qt::BacktabFocusReason)) {
+        activate_reader_pane(ev->reason());
     }
     int index = -1;
     for (size_t i = 0; i < windows.size(); i++) {
@@ -5517,14 +5520,14 @@ void MainWidget::toggle_scrollbar() {
     // toggle_scrollbar is in startup_commands. Strangely the culprit seems to be this line:
     // scroll_bar->show()
     // todo: figure out why this is the case and fix it
-    QTimer::singleShot(100, [&]() {
+    QTimer::singleShot(100, this, [this]() {
         if (scroll_bar->isVisible()) {
             scroll_bar->hide();
         }
         else {
             scroll_bar->show();
         }
-        main_window_width = opengl_widget->width();
+        sync_reader_geometry();
         });
 }
 
@@ -5788,7 +5791,8 @@ void MainWidget::goto_mark(char symbol) {
 void MainWidget::advance_command(std::unique_ptr<Command> new_command, std::wstring* result) {
     if (new_command) {
         std::string command_name = new_command->get_name();
-        if (!new_command->next_requirement(this).has_value()) {
+        auto requirement = new_command->next_requirement(this);
+        if (!requirement) {
             new_command->run();
             if (result) {
                 std::optional<std::wstring> command_result = new_command->get_result();
@@ -5801,13 +5805,17 @@ void MainWidget::advance_command(std::unique_ptr<Command> new_command, std::wstr
                 last_performed_command_name = command_name;
                 last_performed_command_num_repeats = new_command->get_num_repeats();
             }
-            set_last_performed_command(std::move(new_command));
+            auto reader = new_command->interaction_reader();
+            reader->set_last_performed_command(std::move(new_command));
         }
         else {
+            auto reader = new_command->interaction_reader();
+            if (reader != this) {
+                reader->advance_command(std::move(new_command), result);
+                return;
+            }
             pending_command_instance = std::move(new_command);
-
-
-            Requirement next_requirement = pending_command_instance->next_requirement(this).value();
+            const Requirement& next_requirement = *requirement;
             if (next_requirement.type == RequirementType::Text) {
                 show_textbar(utf8_decode(next_requirement.name), pending_command_instance->get_text_default_value(), false);
                 text_command_line_edit->setEchoMode(QLineEdit::EchoMode::Normal);
@@ -6825,7 +6833,7 @@ void MainWidget::handle_delete_selected_bookmark() {
 }
 
 void MainWidget::synchronize_pending_link() {
-    for (auto window : windows) {
+    for (auto window : reader_panes()) {
         if (window != this) {
             window->set_pending_portal(current_pending_portal);
         }
@@ -6850,15 +6858,17 @@ bool MainWidget::event(QEvent* event) {
 
     QTabletEvent* te = dynamic_cast<QTabletEvent*>(event);
     QKeyEvent* ke = dynamic_cast<QKeyEvent*>(event);
-    if (ke && (ke->type() == QEvent::KeyPress)) {
-        // Apparently Qt doesn't send keyPressEvent for tab and backtab anymore, so we have to
-        // manually handle them here.
-        // todo: make sure this doesn't cause problems on linux and mac
-        //if (((ke->key() == Qt::Key_Tab) && (ke->modifiers() == 0)) || ((ke->key() == Qt::Key_Backtab) && (ke->modifiers() == Qt::ShiftModifier))) {
-        //    if (event->isAccepted()) {
-        //        key_event(false, ke);
-        //    }
-        //}
+    if (ke && ke->type() == QEvent::KeyPress && split_owner()->split_pane_ &&
+        (ke->key() == Qt::Key_Tab || ke->key() == Qt::Key_Backtab)) {
+        auto focus = QApplication::focusWidget();
+        auto owner = split_owner();
+        if (focus == owner || focus == owner->split_pane_) {
+            // QWidget consumes Tab for focus traversal before keyPressEvent.
+            // The reader binds these keys to portal navigation and editing.
+            reader_for_key_event()->key_event(false, ke, ke->isAutoRepeat());
+            event->accept();
+            return true;
+        }
     }
 
     if (event->type() == QEvent::WindowActivate) {
@@ -7004,12 +7014,12 @@ bool MainWidget::event(QEvent* event) {
                 QPinchGesture* pinch = static_cast<QPinchGesture*>(gesture->gesture(Qt::PinchGesture));
                 if (pinch->state() == Qt::GestureStarted) {
                     is_pinching = true;
-                    pdf_renderer->no_rerender = true;
+                    opengl_widget->pinch_preview = true;
                 }
                 if ((pinch->state() == Qt::GestureFinished) || (pinch->state() == Qt::GestureCanceled)) {
                     is_pinching = false;
                     is_dragging = false;
-                    pdf_renderer->no_rerender = false;
+                    opengl_widget->pinch_preview = false;
                     invalidate_render();
                 }
                 float scale = pinch->scaleFactor();
@@ -7022,7 +7032,7 @@ bool MainWidget::event(QEvent* event) {
                         opengl_widget->zoom_overview(scale);
                     }
                     else{
-                        QPoint cursor = mapFromGlobal(QCursor::pos());
+                        QPoint cursor = opengl_widget->mapFromGlobal(QCursor::pos());
                         WindowPos cursor_pos = {cursor.x(), cursor.y()};
                         dv()->zoom_in_cursor(cursor_pos, scale);
                     }
@@ -8389,13 +8399,13 @@ void MainWidget::handle_pen_drawing_event(QTabletEvent* te) {
     }
 
     if (te->type() == QEvent::TabletRelease) {
-        finish_drawing(te->pos());
+        finish_drawing(reader_point(te->pos()));
         invalidate_render();
     }
 
     if (te->type() == QEvent::TabletMove) {
         if (is_drawing) {
-            handle_drawing_move(te->pos(), te->pressure());
+            handle_drawing_move(reader_point(te->pos()), te->pressure());
             validate_render();
         }
 
@@ -9897,10 +9907,17 @@ void MainWidget::on_socket_deleted(QLocalSocket* deleted_socket) {
 
 QJsonObject MainWidget::get_json_state() {
     QJsonObject result;
+    result["window_id"] = window_id;
+    result["center_page"] = main_document_view->get_center_page_number();
+    result["view_width"] = main_document_view->get_view_width();
+    result["view_height"] = main_document_view->get_view_height();
+    result["canvas_width"] = opengl_widget->width();
+    result["canvas_height"] = opengl_widget->height();
+    result["device_pixel_ratio"] = opengl_widget->devicePixelRatioF();
+    result["zoom"] = main_document_view->get_zoom_level();
     if (split_owner()->split_pane_) {
         result["pane_index"] = split_owner_ ? 1 : 0;
         result["active_pane"] = split_owner()->active_pane() == this;
-        result["zoom"] = dv()->get_zoom_level();
         if (!split_owner_ && split_pane_) {
             result["secondary_pane"] = split_pane_->get_json_state();
             result["split_layout"] = pdf_splitter_->orientation() == Qt::Vertical ? "vertical" : "horizontal";
@@ -10360,8 +10377,15 @@ void MainWidget::open_tabs(const std::vector<std::wstring>& tabs) {
 }
 
 void MainWidget::handle_goto_tab(const std::wstring& path) {
+    if (split_owner()->split_pane_) {
+        if (!doc() || doc()->get_path() != path) {
+            push_state();
+            open_document(path);
+        }
+        return;
+    }
 
-    // if there is a window with that tab, raise the window
+    // Keep the existing activate-window behavior for a single reader.
     for (auto window : windows) {
         if (window->doc()) {
             if (window->doc()->get_path() == path) {
@@ -11613,15 +11637,11 @@ void MainWidget::create_menu_from_menu_node(
         }
 
         auto command_action = parent->addAction(action_menu_name);
-        connect(command_action, &QAction::triggered, [&, command](){
-
-            auto cmd = command_manager->get_command_with_name(this, command);
-            if (cmd) {
-                handle_command_types(std::move(cmd), 0);
-            }
-            else {
-                execute_macro_if_enabled(utf8_decode(command));
-            }
+        connect(command_action, &QAction::triggered, this, [this, command] {
+            auto reader = active_pane();
+            auto cmd = command_manager->get_command_with_name(reader, command);
+            if (cmd) reader->handle_command_types(std::move(cmd), 0);
+            else reader->execute_macro_if_enabled(utf8_decode(command));
         });
 
     }

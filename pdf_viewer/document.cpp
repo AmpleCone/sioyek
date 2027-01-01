@@ -1362,10 +1362,8 @@ int Document::get_offset_page_number(float y_offset) {
         return -1;
     }
 
-    auto it = std::lower_bound(accum_page_heights.begin(), accum_page_heights.end(), y_offset);
-
-    // std::lower_bound returns an iterator pointing to the first element of the vector not less than y_offset,
-    // but we are looking for the last element of vector that is less than y_offset
+    // A page owns its start offset. PDF links and portals can land exactly here.
+    auto it = std::upper_bound(accum_page_heights.begin(), accum_page_heights.end(), y_offset);
     if (it > accum_page_heights.begin()) {
         it--;
     }

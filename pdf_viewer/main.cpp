@@ -405,7 +405,13 @@ MainWidget* get_window_with_opened_file_path(const std::wstring& file_path) {
     }
 
     if (file_path.size() > 0) {
-        for (auto window : MainWidget::reader_panes()) {
+        auto panes = MainWidget::reader_panes();
+        if (!windows.empty()) {
+            auto active = windows.front()->active_pane();
+            auto it = std::find(panes.begin(), panes.end(), active);
+            if (it != panes.end()) std::iter_swap(panes.begin(), it);
+        }
+        for (auto window : panes) {
             //if (window->doc() && window->doc()->get_path() == file_path) {
 
             if (window->doc()) {
@@ -430,7 +436,7 @@ MainWidget* get_window_with_opened_file_path(const std::wstring& file_path) {
 
 
 void invalidate_render() {
-    for (auto window : windows) {
+    for (auto window : MainWidget::reader_panes()) {
         window->invalidate_render();
     }
 }
@@ -546,7 +552,7 @@ MainWidget* handle_args(const QStringList& arguments, QLocalSocket* origin=nullp
     MainWidget* target_window = nullptr;
     if (parser->isSet("window-id")) {
         target_window = get_window_with_window_id(parser->value("window-id").toInt());
-        if (target_window) target_window = target_window->active_pane();
+        if (target_window && target_window == target_window->split_owner()) target_window = target_window->active_pane();
     }
     else {
         target_window = get_window_with_opened_file_path(pdf_file_name);
@@ -592,39 +598,9 @@ MainWidget* handle_args(const QStringList& arguments, QLocalSocket* origin=nullp
             //target_window->activateWindow();
         }
     }
-    if (parser->isSet("execute-command")) {
-        QString command_string = parser->value("execute-command");
-        QString command_data = parser->value("execute-command-data");
-        if (command_data.size() > 0) {
-            command_string += QString::fromStdString("(") + command_data + QString::fromStdString(")");
-        }
-
-        if (!parser->isSet("wait-for-response")) {
-            origin = nullptr;
-        }
-
-        target_window->execute_macro_from_origin(command_string.toStdWString(), origin);
-    }
-
-    // if no file is specified, use the previous file
-    if (pdf_file_name == L"" && target_window->doc() != nullptr) {
-        if (target_window->doc()) {
-            pdf_file_name = target_window->doc()->get_path();
-        }
-        else {
-            if (windows.size() > 1) {
-                if (windows[windows.size() - 2]->doc()) {
-                    pdf_file_name = windows[windows.size() - 2]->doc()->get_path();
-                }
-            }
-            else {
-                pdf_file_name = tutorial_path.get_path();
-            }
-        }
-    }
-
     if (page != -1) {
-        if (target_window) {
+        if (pdf_file_name.empty() && target_window->doc()) pdf_file_name = target_window->doc()->get_path();
+        if (target_window && !pdf_file_name.empty()) {
             target_window->push_state();
             target_window->open_document_at_location(pdf_file_name, page.value_or(0), x_loc, y_loc, zoom_level);
         }
@@ -645,6 +621,23 @@ MainWidget* handle_args(const QStringList& arguments, QLocalSocket* origin=nullp
         }
     }
 
+    if (parser->isSet("execute-command")) {
+        QString command_string = parser->value("execute-command");
+        QString command_data = parser->value("execute-command-data");
+        if (command_data.size() > 0) {
+            command_string += QString::fromStdString("(") + command_data + QString::fromStdString(")");
+        }
+
+        if (!parser->isSet("wait-for-response")) {
+            origin = nullptr;
+        }
+
+        auto owner = target_window->split_owner();
+        auto previous_active = owner->active_pane();
+        target_window->execute_macro_from_origin(command_string.toStdWString(), origin);
+        if (owner->active_pane() != previous_active) target_window = owner->active_pane();
+    }
+
     if (parser->isSet("focus-text")) {
         QString text = parser->value("focus-text");
         int page = parser->value("focus-text-page").toInt();
@@ -659,7 +652,11 @@ MainWidget* handle_args(const QStringList& arguments, QLocalSocket* origin=nullp
 }
 
 void focus_on_widget(QWidget* widget) {
-    widget->setFocus();
+    if (auto reader = qobject_cast<MainWidget*>(widget)) {
+        reader->activate_reader_pane(Qt::OtherFocusReason);
+    } else {
+        widget->setFocus();
+    }
     widget = widget->window();
 #ifdef Q_OS_WIN
     widget->activateWindow();

@@ -139,7 +139,7 @@ public:
     WindowPos document_to_window_pos_in_pixels_banded(DocumentPos doc_pos);
     NormalizedWindowRect document_to_window_rect(DocumentRect doc_rect);
     WindowRect document_to_window_irect(DocumentRect);
-    NormalizedWindowRect document_to_window_rect_pixel_perfect(DocumentRect doc_rect, int pixel_width, int pixel_height, bool banded = false);
+    NormalizedWindowRect document_to_window_rect_pixel_perfect(DocumentRect doc_rect, int physical_width, int physical_height, bool banded, float display_scale);
     DocumentPos window_to_document_pos(WindowPos window_pos);
     //DocumentPos window_to_document_pos_uncentered(WindowPos window_pos);
     AbsoluteDocumentPos window_to_absolute_document_pos(WindowPos window_pos);
@@ -214,6 +214,7 @@ public:
     std::vector<SmartViewCandidate> find_line_definitions();
     std::optional<std::wstring> get_selected_line_text();
     bool get_is_auto_resize_mode();
+    void set_auto_resize_mode(bool enabled) { is_auto_resize_mode = enabled; }
     void disable_auto_resize_mode();
     void readjust_to_screen();
     float get_half_screen_offset();

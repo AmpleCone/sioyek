@@ -92,8 +92,8 @@ void DocumentView::exit_ruler_mode() {
 }
 
 void DocumentView::set_book_state(OpenedBookState state) {
+    set_zoom_level(state.zoom_level, true, false);
     set_offsets(state.offset_x, state.offset_y);
-    set_zoom_level(state.zoom_level, true);
     presentation_page_number = state.presentation_page;
     is_ruler_mode_ = state.ruler_mode;
     ruler_pos = state.ruler_pos;
@@ -464,40 +464,43 @@ NormalizedWindowRect DocumentView::document_to_window_rect(DocumentRect doc_rect
     return NormalizedWindowRect(top_left, bottom_right);
 }
 
-NormalizedWindowRect DocumentView::document_to_window_rect_pixel_perfect(DocumentRect doc_rect, int pixel_width, int pixel_height, bool banded) {
-
-    if ((pixel_width <= 0) || (pixel_height <= 0)) {
+NormalizedWindowRect DocumentView::document_to_window_rect_pixel_perfect(
+    DocumentRect doc_rect, int physical_width, int physical_height, bool banded, float display_scale) {
+    if (physical_width <= 0 || physical_height <= 0 || display_scale <= 0 ||
+        view_width <= 0 || view_height <= 0) {
         return doc_rect.to_window_normalized(this);
     }
 
-
-    WindowPos top_left, bottom_right;
-    if (banded) {
-        top_left = document_to_window_pos_in_pixels_banded(doc_rect.top_left());
-        bottom_right = document_to_window_pos_in_pixels_banded(doc_rect.bottom_right());
-    }
-    else {
-        top_left = document_to_window_pos_in_pixels_uncentered(doc_rect.top_left());
-        bottom_right = document_to_window_pos_in_pixels_uncentered(doc_rect.bottom_right());
-    }
-
-    bottom_right.x -= ((bottom_right.x - top_left.x) - pixel_width);
-    if (!banded) {
-        //w1.y -= ((w1.y - w0.y) - pixel_height);
-        bottom_right.y -= ((bottom_right.y - top_left.y) - pixel_height);
-    }
-
-    NormalizedWindowPos top_left_normalized = top_left.to_window_normalized(this);
-    NormalizedWindowPos bottom_right_normalized = bottom_right.to_window_normalized(this);
-
-    return NormalizedWindowRect(top_left_normalized, bottom_right_normalized);
+    // Use fractional logical coordinates until the physical framebuffer snap.
+    // The integer WindowPos paths remain appropriate for pointer input.
+    auto logical = [&](DocumentPos pos) {
+        if (banded && fast_coordinates()) {
+            const auto abs = current_document->document_to_absolute_pos(pos);
+            return QPointF((abs.x + offset.x) * zoom_level + view_width / 2.0,
+                           (abs.y - offset.y) * zoom_level + view_height / 2.0);
+        }
+        const auto point = document_to_virtual_pos(pos);
+        return QPointF((point.x + offset.x) * zoom_level + view_width / 2.0,
+                       (point.y - offset.y) * zoom_level + view_height / 2.0);
+    };
+    const auto top_left = logical(doc_rect.top_left());
+    const float left = std::round(top_left.x() * display_scale);
+    const float top = std::round(top_left.y() * display_scale);
+    const auto bottom_right = logical(doc_rect.bottom_right());
+    const float right = banded ? std::round(bottom_right.x() * display_scale) : left + physical_width;
+    const float bottom = banded ? std::round(bottom_right.y() * display_scale) : top + physical_height;
+    const float width = std::max(1.0f, std::round(view_width * display_scale));
+    const float height = std::max(1.0f, std::round(view_height * display_scale));
+    return NormalizedWindowRect(
+        NormalizedWindowPos{2 * left / width - 1, 1 - 2 * top / height},
+        NormalizedWindowPos{2 * right / width - 1, 1 - 2 * bottom / height});
 }
 
 //DocumentPos DocumentView::window_to_document_pos_uncentered(WindowPos window_pos) {
 //    if (current_document) {
 //        return current_document->absolute_to_page_pos_uncentered(
-//            { (window_pos.x - view_width / 2) / zoom_level - offset.x,
-//            (window_pos.y - view_height / 2) / zoom_level + offset.y });
+//            { (window_pos.x - view_width / 2.0f) / zoom_level - offset.x,
+//            (window_pos.y - view_height / 2.0f) / zoom_level + offset.y });
 //    }
 //    else {
 //        return { -1, 0, 0 };
@@ -508,8 +511,8 @@ DocumentPos DocumentView::window_to_document_pos(WindowPos window_pos) {
     if (current_document) {
         return window_to_absolute_document_pos(window_pos).to_document(current_document);
         //return current_document->absolute_to_page_pos_uncentered(
-        //    { (window_pos.x - view_width / 2) / zoom_level - offset.x,
-        //    (window_pos.y - view_height / 2) / zoom_level + offset.y });
+        //    { (window_pos.x - view_width / 2.0f) / zoom_level - offset.x,
+        //    (window_pos.y - view_height / 2.0f) / zoom_level + offset.y });
     }
     else {
         return { -1, 0, 0 };
@@ -519,8 +522,8 @@ DocumentPos DocumentView::window_to_document_pos(WindowPos window_pos) {
 AbsoluteDocumentPos DocumentView::window_to_absolute_document_pos(WindowPos window_pos) {
     VirtualPos virtual_pos = window_to_virtual_pos(window_pos);
     return virtual_to_absolute_pos(virtual_pos);
-    //float doc_x = (window_pos.x - view_width / 2) / zoom_level - offset.x;
-    //float doc_y = (window_pos.y - view_height / 2) / zoom_level + offset.y;
+    //float doc_x = (window_pos.x - view_width / 2.0f) / zoom_level - offset.x;
+    //float doc_y = (window_pos.y - view_height / 2.0f) / zoom_level + offset.y;
     //return { doc_x, doc_y };
 }
 
@@ -584,6 +587,7 @@ void DocumentView::goto_right() {
 }
 
 float DocumentView::set_zoom_level(float zl, bool should_exit_auto_resize_mode, bool readjust) {
+    if (!std::isfinite(zl) || zl <= 0) return zoom_level;
 #ifdef SIOYEK_ANDROID
     const float max_zoom_level = 6.0f;
 #else
@@ -641,7 +645,7 @@ float DocumentView::zoom_in_cursor(WindowPos mouse_pos, float zoom_factor) {
     fvec2 diff = prev_mouse_abs_pos - prev_document_offset;
 
     float old_zoom_level = zoom_level;
-    float new_zoom_level = set_zoom_level(zoom_level * zoom_factor, false);
+    float new_zoom_level = set_zoom_level(zoom_level * zoom_factor, true, false);
     float actual_inc = new_zoom_level / old_zoom_level;
 
     fvec2 new_diff = diff / actual_inc;
@@ -735,17 +739,19 @@ void DocumentView::get_visible_pages(int window_height, std::vector<int>& visibl
 }
 
 void DocumentView::move_pages(int num_pages) {
-    if (!current_document) return;
-    int current_page = get_center_page_number();
-    if (current_page == -1) {
-        current_page = 0;
-    }
+    if (!current_document || current_document->num_pages() == 0) return;
+    const int current_page = std::max(0, get_center_page_number());
+    const int step = two_page_mode ? 2 : 1;
+    const auto requested_page = current_page + static_cast<long long>(num_pages) * step;
+    const int next_page = static_cast<int>(std::clamp(requested_page, 0LL,
+        static_cast<long long>(current_document->num_pages() - 1)));
+    if (next_page == current_page) return;
 
-    int padding = two_page_mode ? page_space_y : PAGE_PADDINGS;
-
-    move_virtual(0, num_pages * (current_document->get_page_height(current_page) + padding));
-    // this is only so that we don't go out of bounds
-    move_absolute(0, 0);
+    // Preserve the position within the page even when neighboring pages differ in height.
+    const float target_start = get_page_offset(next_page);
+    const float target_end = target_start + current_document->get_page_height(next_page);
+    const float within_page = get_offset_y() - get_page_offset(current_page);
+    set_offset_y(std::clamp(target_start + within_page, target_start, std::nextafter(target_end, target_start)));
 }
 
 void DocumentView::move_screens(int num_screens) {
@@ -2177,8 +2183,8 @@ void DocumentView::fill_cached_virtual_rects(bool force) {
 
 VirtualPos DocumentView::window_to_virtual_pos(const WindowPos& window_pos) {
 
-    float vx = (window_pos.x - view_width / 2) / zoom_level - offset.x;
-    float vy = (window_pos.y - view_height / 2) / zoom_level + offset.y;
+    float vx = (window_pos.x - view_width / 2.0f) / zoom_level - offset.x;
+    float vy = (window_pos.y - view_height / 2.0f) / zoom_level + offset.y;
     return { vx, vy };
 }
 

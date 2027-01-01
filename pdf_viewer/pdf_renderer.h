@@ -111,7 +111,6 @@ class PdfRenderer : public QObject {
     int get_pending_response_index_with_thread_index(const RenderRequest& req, int thread_index);
 
 public:
-    bool no_rerender = false;
 
     PdfRenderer(int num_threads, bool* should_quit_pointer, fz_context* context_to_clone);
     ~PdfRenderer();
@@ -136,7 +135,7 @@ public:
         std::optional<std::pair<int,
         int>> range = {});
 
-    GLuint find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, bool prefetch = false);
+    GLuint find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, bool prefetch = false, bool allow_enqueue = true);
     void cancel_search(std::mutex* owner);
     void delete_old_pages(bool force_all = false, bool invalidate_all = false);
     void add_password(std::wstring path, std::string password);

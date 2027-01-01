@@ -47,9 +47,6 @@ enum HighlightRenderFlags
 
 
 struct OpenGLSharedResources {
-    GLuint vertex_buffer_object = 0;
-    GLuint uv_buffer_object = 0;
-    GLuint line_points_buffer_object = 0;
     GLuint rendered_program = 0;
     GLuint rendered_dark_program = 0;
     GLuint custom_color_program = 0;
@@ -108,6 +105,10 @@ public:
     ColorPalette get_current_color_mode();
 private:
     static OpenGLSharedResources shared_gl_objects;
+    // Dynamic draw data belongs to this widget and its VAO.
+    GLuint vertex_buffer_object = 0;
+    GLuint uv_buffer_object = 0;
+    GLuint line_points_buffer_object = 0;
 
     bool is_opengl_initialized = false;
     GLuint vertex_array_object;
@@ -201,6 +202,7 @@ protected:
 
 public:
     bool is_helper_waiting_for_render = false;
+    bool pinch_preview = false;
     std::optional<QImage> cached_framebuffer;
     int last_cache_num_drawings = -1;
     float last_cache_offset_x = -1;

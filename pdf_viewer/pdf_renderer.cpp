@@ -1,6 +1,8 @@
 #include "pdf_renderer.h"
 #include "utils.h"
 #include <qdatetime.h>
+#include <cmath>
+#include <limits>
 
 extern bool LINEAR_TEXTURE_FILTERING;
 extern int NUM_V_SLICES;
@@ -163,9 +165,9 @@ void PdfRenderer::cancel_search(std::mutex* owner) {
 
 //should only be called from the main thread
 
-GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, bool prefetch) {
+GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height, bool prefetch, bool allow_enqueue) {
     //fz_document* doc = get_document_with_path(path);
-    if (path.size() > 0) {
+    if (!path.empty() && std::isfinite(zoom_level) && zoom_level > 0 && display_scale > 0) {
         RenderRequest req;
         req.path = path;
         req.page = page;
@@ -177,10 +179,13 @@ GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_
         req.should_render_annotations = should_render_annotations;
         cached_response_mutex.lock();
         GLuint result = 0;
+        bool already_rendering = false;
         for (auto& cached_resp : cached_responses) {
-            if (cached_resp.pending) continue;
-
-            if ((cached_resp.request == req) && (cached_resp.invalid == false)) {
+            if ((cached_resp.request == req) && !cached_resp.invalid) {
+                if (cached_resp.pending) {
+                    already_rendering = true;
+                    continue;
+                }
                 cached_resp.last_access_time = QDateTime::currentMSecsSinceEpoch();
 
                 if (page_width) *page_width = cached_resp.width;
@@ -237,13 +242,9 @@ GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_
         }
         cached_response_mutex.unlock();
         if (result == 0) {
-            if (TOUCH_MODE) {
-                if (!no_rerender) {
-                    add_request(path, page, should_render_annotations, zoom_level, display_scale, index, num_h_slices, num_v_slices, prefetch);
-                }
-            }
-            else {
-                add_request(path, page, should_render_annotations, zoom_level, display_scale, index, num_h_slices, num_v_slices, prefetch);
+            if (!already_rendering && allow_enqueue) {
+                add_request(path, page, should_render_annotations, zoom_level, display_scale,
+                    index, num_h_slices, num_v_slices, prefetch);
             }
             if (prefetch) return 0;
             return try_closest_rendered_page(
@@ -271,11 +272,12 @@ GLuint PdfRenderer::try_closest_rendered_page(std::wstring doc_path, int page, b
     */
     cached_response_mutex.lock();
 
-    float min_diff = 10000.0f;
-    GLuint best_texture = 0;
+    float min_diff = std::numeric_limits<float>::infinity();
+    float best_zoom = 0;
+    RenderResponse* best = nullptr;
 
-    for (const auto& cached_resp : cached_responses) {
-        if (cached_resp.pending) continue;
+    for (auto& cached_resp : cached_responses) {
+        if (cached_resp.pending || cached_resp.invalid) continue;
         if ((cached_resp.request.slice_index == index) &&
             (cached_resp.request.num_h_slices == num_h_slices) &&
             (cached_resp.request.num_v_slices == num_v_slices) &&
@@ -284,17 +286,22 @@ GLuint PdfRenderer::try_closest_rendered_page(std::wstring doc_path, int page, b
             (cached_resp.request.should_render_annotations == should_render_annotations) &&
             (cached_resp.request.page == page) &&
             (cached_resp.texture != 0)) {
-            float diff = cached_resp.request.zoom_level - zoom_level;
-            if (diff <= min_diff) {
+            const float ratio = cached_resp.request.zoom_level / zoom_level;
+            if (ratio <= 0 || !std::isfinite(ratio)) continue;
+            const float diff = std::max(ratio, 1.0f / ratio);
+            if (diff < min_diff || (diff == min_diff && cached_resp.request.zoom_level > best_zoom)) {
                 min_diff = diff;
-                best_texture = cached_resp.texture;
-                if (page_width) *page_width = static_cast<int>(cached_resp.width * zoom_level / cached_resp.request.zoom_level);
-                if (page_height) *page_height = static_cast<int>(cached_resp.height * zoom_level / cached_resp.request.zoom_level);
+                best_zoom = cached_resp.request.zoom_level;
+                best = &cached_resp;
+                if (page_width) *page_width = qRound(cached_resp.width / ratio);
+                if (page_height) *page_height = qRound(cached_resp.height / ratio);
             }
         }
     }
+    if (best) best->last_access_time = QDateTime::currentMSecsSinceEpoch();
+    const GLuint texture = best ? best->texture : 0;
     cached_response_mutex.unlock();
-    return best_texture;
+    return texture;
 }
 
 void PdfRenderer::delete_old_pages(bool force_all, bool invalidate_all) {
@@ -304,10 +311,6 @@ void PdfRenderer::delete_old_pages(bool force_all, bool invalidate_all) {
     that created them, so we add old pixmaps to pixmaps_to_delete and delete them later from the worker thread
     */
 
-    if (no_rerender) {
-        // don't release while resizing, can cause a blank screen
-        return;
-    }
 
     cached_response_mutex.lock();
     std::vector<int> indices_to_delete;

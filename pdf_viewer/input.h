@@ -79,6 +79,7 @@ public:
     void set_next_requirement_with_string(std::wstring str);
 
     virtual void run();
+    MainWidget* interaction_reader() const { return widget; }
     virtual std::string get_name();
     virtual std::string get_pending_name();
     virtual std::string get_human_readable_name();

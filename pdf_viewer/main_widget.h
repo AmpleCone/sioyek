@@ -473,6 +473,10 @@ public:
     QLabel* split_focus_indicator_ = nullptr;
     std::optional<DocumentViewState> split_companion_;
     bool split_companion_was_first_ = false;
+    int split_companion_width_ = 0;
+    bool split_companion_auto_width_ = false;
+    QRect reader_geometry_;
+    bool reader_resize_command_pending_ = false;
     double split_fractions_[2] = {0.5, 0.5};
     bool resizing_split_ = false;
     bool linked_navigation_ = false;
@@ -483,6 +487,10 @@ public:
     MainWidget* secondary_pane() const { return split_pane_.data(); }
     void toggle_split(Qt::Orientation orientation = Qt::Horizontal);
     void focus_split_pane(int side);
+    void activate_reader_pane(Qt::FocusReason reason);
+    void sync_reader_geometry();
+    MainWidget* reader_for_key_event();
+    QPoint reader_point(QPoint window_point) const;
     void update_split_focus();
     void resize_split_preserving_zoom(const std::function<void()>& resize);
     void adjust_split_divider(int steps, Qt::Orientation orientation);
@@ -490,6 +498,7 @@ public:
     void toggle_linked_navigation();
     void mirror_split_navigation(Command* command);
     void restore_split_geometry();
+    void activate_reader_layouts();
     static std::vector<MainWidget*> reader_panes();
     void set_command_textbox_text(const std::wstring& txt);
     void change_selected_highlight_type(char new_type);
@@ -755,6 +764,7 @@ public:
     qint64 last_press_msecs = 0;
     QTime last_quick_tap_time;
     QTime last_middle_down_time;
+    bool middle_button_down_ = false;
     QPoint last_quick_tap_position;
     std::optional<QPoint> context_menu_right_click_pos = {};
 

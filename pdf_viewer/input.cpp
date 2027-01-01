@@ -362,6 +362,7 @@ public:
 
 class MacroCommand : public Command {
     std::vector<std::unique_ptr<Command>> commands;
+    std::vector<CommandInvocation> invocations;
     std::vector<std::string> modes;
     //std::wstring commands;
     std::string name;
@@ -414,6 +415,7 @@ public:
                     modes.push_back(command_invocation.mode_string().toStdString());
                 }
 
+                invocations.push_back(command_invocation);
                 commands.push_back(get_subcommand(command_invocation));
                 performed.push_back(false);
                 pre_performed.push_back(false);
@@ -461,6 +463,7 @@ public:
         }
         else {
             for (int i = 0; i < commands.size(); i++) {
+                if (performed[i]) continue;
                 std::optional<Requirement> req = commands[i]->next_requirement(widget);
                 if (req) {
                     if (req->type == RequirementType::Text || req->type == RequirementType::Password) {
@@ -494,6 +497,7 @@ public:
         }
         else {
             for (int i = 0; i < commands.size(); i++) {
+                if (performed[i]) continue;
                 std::optional<Requirement> req = commands[i]->next_requirement(widget);
                 if (req) {
                     if (req.value().type == RequirementType::Generic) {
@@ -514,6 +518,7 @@ public:
         }
         else {
             for (int i = 0; i < commands.size(); i++) {
+                if (performed[i]) continue;
                 std::optional<Requirement> req = commands[i]->next_requirement(widget);
                 if (req) {
                     if (req.value().type == RequirementType::Generic) {
@@ -535,6 +540,7 @@ public:
         else {
 
             for (int i = 0; i < commands.size(); i++) {
+                if (performed[i]) continue;
                 std::optional<Requirement> req = commands[i]->next_requirement(widget);
                 if (req) {
                     if (req.value().type == RequirementType::Symbol) {
@@ -573,6 +579,7 @@ public:
         }
         else {
             for (int i = 0; i < commands.size(); i++) {
+                if (performed[i]) continue;
                 std::optional<Requirement> req = commands[i]->next_requirement(widget);
                 if (req) {
                     if (req->type == RequirementType::File || req->type == RequirementType::Folder) {
@@ -591,6 +598,7 @@ public:
         }
         else {
             for (int i = 0; i < commands.size(); i++) {
+                if (performed[i]) continue;
                 std::optional<Requirement> req = commands[i]->next_requirement(widget);
                 if (req) {
                     if (req.value().type == reqtype) {
@@ -645,7 +653,7 @@ public:
         }
         else {
             for (int i = 0; i < commands.size(); i++) {
-                if (commands[i]->next_requirement(widget)) {
+                if (!performed[i] && commands[i]->next_requirement(widget)) {
                     return commands[i]->get_file_path_requirement_root_dir();
                 }
             }
@@ -669,14 +677,9 @@ public:
         }
         else {
             for (int i = 0; i < commands.size(); i++) {
-                if (commands[i]->next_requirement(widget)) {
-                    return commands[i]->next_requirement(widget);
-                }
-                else {
-                    if (!performed[i]) {
-                        perform_subcommand(i);
-                    }
-                }
+                if (performed[i]) continue;
+                if (auto requirement = commands[i]->next_requirement(this->widget)) return requirement;
+                perform_subcommand(i);
             }
             return {};
         }
@@ -699,8 +702,24 @@ public:
                 commands[index]->set_num_repeats(0);
             }
 
+            auto owner = widget->split_owner();
+            auto previous_active = owner->active_pane();
             commands[index]->run();
             performed[index] = true;
+
+            // Recreate only commands whose arguments have not been requested yet.
+            // A later click or async reply must not redirect an in-flight command.
+            auto target = owner->active_pane();
+            if (target != previous_active) {
+                widget = target;
+                if (!is_modal) {
+                    for (size_t i = index + 1; i < commands.size(); ++i) {
+                        commands[i] = get_subcommand(invocations[i]);
+                        commands[i]->set_result_socket(result_socket);
+                        commands[i]->set_result_mutex(is_done, result_holder);
+                    }
+                }
+            }
         }
     }
 
@@ -891,7 +910,7 @@ public:
             }
             else {
                 for (int i = 0; i < commands.size(); i++) {
-                    if (commands[i]->next_requirement(widget)) {
+                    if (!performed[i] && commands[i]->next_requirement(widget)) {
                         return commands[i]->get_pending_name();
                     }
                 }
@@ -8439,12 +8458,16 @@ void Command::run() {
     if (this->requires_document() && !(widget->main_document_view_has_document())) {
         return;
     }
-    widget->add_command_being_performed(this);
+    QPointer<MainWidget> origin(widget);
+    origin->sync_reader_geometry();
+    origin->add_command_being_performed(this);
     perform();
-    widget->mirror_split_navigation(this);
-    widget->validate_render();
+    if (origin) {
+        origin->mirror_split_navigation(this);
+        if (origin->isVisible()) origin->validate_render();
+    }
     on_result_computed();
-    widget->remove_command_being_performed(this);
+    if (origin) origin->remove_command_being_performed(this);
 }
 
 std::vector<char> Command::special_symbols() {
