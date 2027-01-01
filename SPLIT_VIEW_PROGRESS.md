@@ -15,7 +15,7 @@
 
 参考提交主线为 `7ad6392`（双栏）、`7c0efbb`（上下布局）、`cb4b4c1`（调整栏宽时保留相对倍率）、`badbd20`（联动）、`8718329`（物理像素和缓存倍率）及 `7efe654`（翻页边界）。会话和工作区布局可参考 `6f63bb5`。这些是对照点，当前分支采用选择性移植。
 
-**当前迭代，2027-01-01。** 已核对源码、Git、Windows 构建脚本和两份通过日志。先建立并提交本记录，再复核尚无专门通过日志的切片渲染路径。登记时没有待提交的功能源码变更，`plugin/` 是原有未跟踪目录。没有收到新的具体故障复现。
+**当前迭代，2027-01-01。** 进度基线已提交（`485fc87`），随后在现有构建上通过 HiDPI 切片像素回归。本轮没有修改功能源码或发现新的可复现故障。`plugin/` 是原有未跟踪目录。
 
 ## Implementation Overview
 
@@ -36,6 +36,7 @@
 - [x] 相同或不同 PDF 独立导航，标签切换、栏位 ID 路由、组合命令、搜索和历史前后跳转。
 - [x] 独立缩放、适应栏高、光标锚点缩放、拖动与居中分隔条。
 - [x] DPR 1 和 DPR 1.5 的 framebuffer 尺寸、内容位置和像素尺寸。
+- [x] 启用切片渲染后，DPR 1.5 下右栏的矩形位置、尺寸及内部链接。
 - [x] 交换、联动、反复收展、搜索时收起、副栏关闭窗口并正常退出。
 - [x] PDF 内部链接、真实 Tab Portal、helper window 开关、整窗调整大小及最大化恢复。
 
@@ -59,7 +60,7 @@
 | **SV-003** 已修复 · P1 | 执行 `focus_left_pane;goto_beginning;focus_right_pane;next_page`。预期最后翻右栏。原组合命令可继续操作旧栏。焦点在阅读区时 Tab 还可能被 Qt 用来遍历焦点 | [input.cpp](pdf_viewer/input.cpp) 重建切栏后尚未执行的子命令。[main_widget.cpp](pdf_viewer/main_widget.cpp) 保留阅读区 Tab 的 Portal 语义，按当前栏打开标签 | 组合命令、定向栏位 ID、同文档标签切换及真实 Tab Portal 通过。 `576c54b` |
 | **SV-004** 已修复 · P1 | 从页首翻下一页，或打开目标为第 2 页页首的 PDF 链接。预期栏位显示到达目标页。此前精确页边界可能仍归上一页 | [document_view.cpp](pdf_viewer/document_view.cpp) 按目标页真实起点移动，[document.cpp](pdf_viewer/document.cpp) 用 `upper_bound` 让页首归本页 | 独立翻页、历史前后跳转、内部 PDF 链接及 Tab Portal 通过。 `576c54b` |
 | **SV-005** 已修复 · P1 | 在副栏发起搜索并立即折叠或关闭。预期不再访问被销毁的搜索结果状态。修复前确认了悬空引用路径，无独立崩溃日志 | 搜索任务持有 widget 字段指针。[pdf_renderer.cpp](pdf_viewer/pdf_renderer.cpp) 在销毁前撤销排队请求并等待活动请求解除引用，[main_widget.cpp](pdf_viewer/main_widget.cpp) 给 Qt 应用信号连接指定 widget 生命周期 | 搜索时折叠、六轮收展及正常退出通过。长期内存泄漏仍待测。 `ac8f432`、`7b84484` |
-| **SV-006** 已修复 · P1 | 同页以不同倍率显示，或在分数 DPR 下绘制奇数尺寸纹理。预期两栏请求共存，纹理按物理像素绘制。原排队逻辑会互相取消不同倍率，绘制还会截断逻辑小数 | [pdf_renderer.cpp](pdf_viewer/pdf_renderer.cpp) 保留不同倍率的可见请求并按比例选临时纹理。[document_view.cpp](pdf_viewer/document_view.cpp) 使用物理像素对齐 | 不同倍率导航和当前物理像素夹具通过。强制切片路径另行验证。 `ac8f432`、`576c54b` |
+| **SV-006** 已修复 · P1 | 同页以不同倍率显示，或在分数 DPR 下绘制奇数尺寸纹理。预期两栏请求共存，纹理按物理像素绘制。原排队逻辑会互相取消不同倍率，绘制还会截断逻辑小数 | [pdf_renderer.cpp](pdf_viewer/pdf_renderer.cpp) 保留不同倍率的可见请求并按比例选临时纹理。[document_view.cpp](pdf_viewer/document_view.cpp) 使用物理像素对齐 | 不同倍率导航和物理像素夹具通过。DPR 1.5 下启用切片后，右栏矩形尺寸与位置也通过。 `ac8f432`、`576c54b` |
 
 新问题取下一个未使用编号。没有实际复现时标为「待调查」，保留复现条件、证据来源、预期/实际、代码位置及待查项。修复提交和通过日志就绪后再标为「已修复」，不删除旧条目。
 
@@ -70,16 +71,18 @@
 ```powershell
 pwsh -File .\scripts\test-split-view-windows.ps1 -Scale 0.5 -Samples 0
 pwsh -File .\scripts\test-split-view-windows.ps1 -Scale 0.75 -Samples 4 -NativeInput
+pwsh -File .\scripts\test-split-view-windows.ps1 -Scale 0.75 -Samples 4 -Sliced -PixelOnly
 ```
 
-上面两条命令适用于记录中的原生 DPR 2 桌面。 `-Scale` 是 Qt 倍率，验证结果以应用报告的实际 DPR 为准。带 `-NativeInput` 的测试需要可交互桌面，会对验证过的目标窗口发送 Windows 键鼠事件。 `-PixelOnly` 可快速复测右栏像素及内部链接， `-Sliced` 可开启切片路径。
+上面的命令适用于记录中的原生 DPR 2 桌面。 `-Scale` 是 Qt 倍率，验证结果以应用报告的实际 DPR 为准。带 `-NativeInput` 的测试需要可交互桌面，会对验证过的目标窗口发送 Windows 键鼠事件。 `-PixelOnly` 可快速复测右栏像素及内部链接， `-Sliced` 可开启切片路径。
 
 | 类型 | 已记录结果 |
 |---|---|
 | 自动化，普通 DPI | [verification.log](../sioyek-build/out/split-view/verification.log)，实际 DPR 1，38 项通过。含单栏、双栏、焦点和命令分发、缩放、历史、搜索、尺寸、链接、反复开合与退出。矩形 266 × 66，预期 267 × 67 |
 | 自动化，HiDPI 与真实输入 | [verification-hidpi.log](../sioyek-build/out/split-view/verification-hidpi.log)，实际 DPR 1.5，MSAA 请求值 4，54 项通过。含原生快捷键、点击和滚轮、光标锚点缩放、分隔条拖动、最大化恢复、helper window 与 Tab Portal。矩形 417 × 104，与预期一致 |
+| 自动化，HiDPI 切片 | [verification-sliced.log](../sioyek-build/out/split-view/verification-sliced.log)，实际 DPR 1.5，MSAA 请求值 4，15 项通过。右栏矩形实测 425 × 106 物理像素，与预期一致，原有位置断言、内部链接及正常退出均通过 |
 | 人工验证 | 没有单独记录人工通过项。脚本注入的真实 Windows 输入计为自动化结果 |
-| 尚未验证 | 书签全流程、编辑或跨文档 Portal、混合 DPI 多显示器、实际 MSAA 采样数、长时间内存行为，以及强制切片专门回归 |
+| 尚未验证 | 书签全流程、编辑或跨文档 Portal、混合 DPI 多显示器、实际 MSAA 采样数、长时间内存行为，以及跨切片边界的连续性 |
 | 历史失败 | 早期构建的右栏像素断言和精确页首链接断言失败，分别对应 SV-001、SV-004。已在 `576c54b` 复测通过 |
 
 [build.log](../sioyek-build/out/split-view/build.log) 仅用于确认构建结果。渲染、输入和正常退出的结论取自对应回归日志。
@@ -91,12 +94,12 @@ pwsh -File .\scripts\test-split-view-windows.ps1 -Scale 0.75 -Samples 4 -NativeI
 | 2026-12-30 | 优化基线 `dcfb82c`，保留 MuPDF store 上限、MSAA 配置、切片预取和延迟释放修复 |
 | 2026-12-31 | `ac8f432`、`cd04662`、`7b84484`，接入 Qt 双栏并复用本地渲染器。增加按栏取消搜索和 Qt 连接销毁处理 |
 | 2027-01-01 | `576c54b`，统一视口及 DPI 换算、隔离动态 OpenGL 缓冲区、修正命令路由与页边界。最终 Windows 构建通过 DPR 1 的 38 项和 DPR 1.5 的 54 项回归 |
-| 2027-01-01 | 建立本记录，补录 SV-001–SV-006、参考提交和可复跑的回归基线。下一步为切片像素回归 |
+| 2027-01-01 | `485fc87` 建立本记录，补录 SV-001–SV-006、参考提交和可复跑的回归基线。随后使用同一构建通过 HiDPI 切片像素回归 |
 
 ## Next Steps
 
-1. **P1** 运行带 `-Sliced -PixelOnly` 的 DPR 1.5 测试并记录结果。先确认夹具实际走切片路径；若失败先登记新 ID，保留现有像素容差。
-2. **P1** 补齐书签、同文档标注和跨文档 Portal 的回归。遇到用户可稳定复现的故障，优先保留其操作序列和日志。
+1. **P1** 补齐书签、同文档标注和跨文档 Portal 的回归。遇到用户可稳定复现的故障，优先保留其操作序列和日志。
+2. **P1** 增加跨切片边界的像素夹具，检查缩放和分隔条拖动后的拼接连续性，保留现有像素容差。
 3. **P2** 用大型扫描 PDF 做重复开合和长时运行，记录 RSS、GPU 内存、退出结果及缩放变化。区分共享缓存保留与无法释放的资源。
 4. **P2** 验证物理显示器切换、触控输入和副栏关闭时的异步扩展行为。按用户需求决定是否增加跨重启布局及标签状态。
 
